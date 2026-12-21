@@ -188,7 +188,10 @@ object TimeFormatter {
         return "${yearMonth.year}年${yearMonth.monthValue}月"
     }
 
-    fun describeScheduleRule(task: ScheduleTask): String {
+    fun describeScheduleRule(
+        task: ScheduleTask,
+        format: TimeDisplayFormat = TimeDisplayFormat.HOUR_24
+    ): String {
         return when (task.scheduleType) {
             ScheduleType.SINGLE_DATE -> "单次日期：${task.singleDate ?: "未指定"}"
             ScheduleType.WEEKLY -> {
@@ -204,8 +207,26 @@ object TimeFormatter {
                     if (!task.startDate.isNullOrBlank()) add("自 ${task.startDate}")
                     if (!task.endDate.isNullOrBlank()) add("至 ${task.endDate}")
                 }.joinToString(" ")
-                if (bounds.isBlank()) base else "$base（$bounds）"
+                val withBounds = if (bounds.isBlank()) base else "$base（$bounds）"
+                val validOverrides = task.dayTimeOverrides
+                    .filterKeys { it in task.daysOfWeek }
+                    .toSortedMap()
+                if (validOverrides.isEmpty()) {
+                    withBounds
+                } else {
+                    val detail = validOverrides.entries.take(3).joinToString("，") { (dow, slot) ->
+                        "${weekdayChinese(dow)} ${formatRange(slot.startTime, slot.endTime, format)}"
+                    }
+                    val suffix = if (validOverrides.size > 3) " 等" else ""
+                    "$withBounds · 分日时段：$detail$suffix"
+                }
             }
         }
+    }
+
+    fun formatAlertLabel(alertMinutesBefore: Int?, voiceReadoutEnabled: Boolean): String {
+        if (alertMinutesBefore == null) return "不提醒"
+        val base = if (alertMinutesBefore <= 0) "准点提醒" else "提前 ${alertMinutesBefore} 分钟"
+        return if (voiceReadoutEnabled) "$base · 语音朗读" else base
     }
 }

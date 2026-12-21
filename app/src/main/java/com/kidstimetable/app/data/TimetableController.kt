@@ -1,5 +1,6 @@
 package com.kidstimetable.app.data
 
+import com.kidstimetable.app.domain.AlertAndDragHelper
 import com.kidstimetable.app.domain.EffectivePermissions
 import com.kidstimetable.app.domain.PinAndPermissionManager
 import com.kidstimetable.app.domain.PinVerifyResult
@@ -7,8 +8,10 @@ import com.kidstimetable.app.domain.TimeFormatter
 import com.kidstimetable.app.model.CalendarViewType
 import com.kidstimetable.app.model.ChildProfile
 import com.kidstimetable.app.model.CloudSession
+import com.kidstimetable.app.model.DayTimeSlot
 import com.kidstimetable.app.model.DeviceViewMode
 import com.kidstimetable.app.model.ExceptionType
+import com.kidstimetable.app.model.ExpandedOccurrence
 import com.kidstimetable.app.model.FamilySnapshot
 import com.kidstimetable.app.model.PersistedAppState
 import com.kidstimetable.app.model.ScheduleTask
@@ -54,7 +57,8 @@ class TimetableController(
     private val stateStore: JsonStateStore,
     private val syncClient: SupabaseSyncClient = SupabaseSyncClient(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    initialDate: LocalDate = LocalDate.now()
+    initialDate: LocalDate = LocalDate.now(),
+    private val onStatePersisted: ((PersistedAppState, FamilySnapshot) -> Unit)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val inviteRandom = SecureRandom()
@@ -64,8 +68,10 @@ class TimetableController(
 
     init {
         val loaded = stateStore.loadOrDefault(initialDate)
-        _uiState = MutableStateFlow(buildUiState(loaded, selectedDate = initialDate))
+        val initialUi = buildUiState(loaded, selectedDate = initialDate)
+        _uiState = MutableStateFlow(initialUi)
         uiState = _uiState.asStateFlow()
+        onStatePersisted?.invoke(loaded, initialUi.activeSnapshot)
 
         if (loaded.syncBackendMode == SyncBackendMode.SUPABASE_CLOUD && loaded.cloudSession.hasJoinedFamily) {
             startRealtimeAndRefresh()
@@ -131,6 +137,28 @@ class TimetableController(
     fun togglePhoneWeekLayout() {
         val cur = _uiState.value
         _uiState.value = cur.copy(useGridInPhoneWeekView = !cur.useGridInPhoneWeekView)
+    }
+
+    fun toggleDeviceAlertsEnabled() {
+        val cur = _uiState.value.persisted
+        val next = !cur.deviceAlertsEnabled
+        persistAndPublish(
+            cur.copy(deviceAlertsEnabled = next),
+            status = if (next) "已开启本机提醒通知" else "已关闭本机提醒通知"
+        )
+    }
+
+    fun toggleDeviceVoiceReadoutEnabled() {
+        val cur = _uiState.value.persisted
+        val next = !cur.deviceVoiceReadoutEnabled
+        persistAndPublish(
+            cur.copy(deviceVoiceReadoutEnabled = next),
+            status = if (next) "已开启本机到点语音播报" else "已关闭本机到点语音播报"
+        )
+    }
+
+    fun postUserError(msg: String) {
+        postError(msg)
     }
 
     fun selectChildFilter(childId: String?) {
@@ -367,6 +395,11 @@ class TimetableController(
                 if (!draft.startDate.isNullOrBlank() && !draft.endDate.isNullOrBlank() && draft.endDate < draft.startDate) {
                     return "生效结束日期不能早于开始日期"
                 }
+                for ((dow, slot) in draft.dayTimeOverrides) {
+                    if (dow in draft.daysOfWeek && !TimeFormatter.isValidTimeRange(slot.startTime, slot.endTime)) {
+                        return "${TimeFormatter.weekdayChinese(dow)} 的时间段无效（需结束晚于开始）"
+                    }
+                }
             }
             ScheduleType.SINGLE_DATE -> {
                 if (draft.singleDate.isNullOrBlank() || !TimeFormatter.isValidIsoDate(draft.singleDate)) {
@@ -374,6 +407,17 @@ class TimetableController(
                 }
             }
         }
+
+        val cleanDayOverrides: Map<Int, DayTimeSlot> =
+            if (draft.scheduleType == ScheduleType.WEEKLY && draft.daysOfWeek.size >= 2) {
+                draft.dayTimeOverrides
+                    .filterKeys { it in draft.daysOfWeek }
+                    .mapValues { (_, slot) -> DayTimeSlot(slot.startTime.trim(), slot.endTime.trim()) }
+            } else {
+                emptyMap()
+            }
+        val cleanAlertMinutes = draft.alertMinutesBefore?.takeIf { it >= 0 }
+        val cleanVoiceReadout = cleanAlertMinutes != null && draft.voiceReadoutEnabled
 
         val snap = cur.activeSnapshot
         val normalized = draft.copy(
@@ -384,8 +428,11 @@ class TimetableController(
             notes = draft.notes.trim(),
             singleDate = if (draft.scheduleType == ScheduleType.SINGLE_DATE) draft.singleDate?.trim() else null,
             daysOfWeek = if (draft.scheduleType == ScheduleType.WEEKLY) draft.daysOfWeek else emptySet(),
+            dayTimeOverrides = cleanDayOverrides,
             startDate = if (draft.scheduleType == ScheduleType.WEEKLY) draft.startDate?.trim()?.ifBlank { null } else null,
-            endDate = if (draft.scheduleType == ScheduleType.WEEKLY) draft.endDate?.trim()?.ifBlank { null } else null
+            endDate = if (draft.scheduleType == ScheduleType.WEEKLY) draft.endDate?.trim()?.ifBlank { null } else null,
+            alertMinutesBefore = cleanAlertMinutes,
+            voiceReadoutEnabled = cleanVoiceReadout
         )
 
         if (cur.persisted.syncBackendMode == SyncBackendMode.LOCAL_DEMO) {
@@ -519,6 +566,76 @@ class TimetableController(
 
         runCloudMutation("已同步恢复本次默认安排") { session ->
             syncClient.deleteException(session, target.id)
+        }
+        return null
+    }
+
+    fun applyDraggedOccurrenceTime(
+        occurrence: ExpandedOccurrence,
+        newStartTime: String,
+        newEndTime: String,
+        singleDateOnly: Boolean
+    ): String? {
+        val cur = _uiState.value
+        if (!cur.permissions.canEditSchedule) return "当前为儿童只读模式，无法拖拽调整日程"
+        if (!TimeFormatter.isValidTimeRange(newStartTime, newEndTime)) {
+            return "拖拽后的时间范围无效"
+        }
+
+        if (singleDateOnly) {
+            return saveSingleOccurrenceException(
+                taskId = occurrence.taskId,
+                childId = occurrence.childId,
+                date = occurrence.date,
+                type = ExceptionType.OVERRIDE,
+                overrideStartTime = newStartTime,
+                overrideEndTime = newEndTime,
+                overrideResponsiblePerson = occurrence.responsiblePerson,
+                overrideNotes = occurrence.notes
+            )
+        }
+
+        val snap = cur.activeSnapshot
+        val rawTask = snap.tasks.firstOrNull { it.id == occurrence.taskId } ?: return "未找到对应日程任务"
+        val dow = LocalDate.parse(occurrence.date).dayOfWeek.value
+        val updatedTask = if (rawTask.scheduleType == ScheduleType.SINGLE_DATE) {
+            rawTask.copy(startTime = newStartTime, endTime = newEndTime)
+        } else {
+            AlertAndDragHelper.applyWeeklyWeekdayTimeChange(rawTask, dow, newStartTime, newEndTime)
+        }
+        val existingOverride = snap.exceptions.firstOrNull {
+            it.taskId == occurrence.taskId &&
+                it.childId == occurrence.childId &&
+                it.exceptionDate == occurrence.date &&
+                it.type == ExceptionType.OVERRIDE
+        }
+        val statusMsg = if (rawTask.scheduleType == ScheduleType.SINGLE_DATE) {
+            "已调整「${updatedTask.title}」为 $newStartTime - $newEndTime"
+        } else {
+            "已将「${updatedTask.title}」每${TimeFormatter.weekdayChinese(dow)}时间设为 $newStartTime - $newEndTime"
+        }
+
+        if (cur.persisted.syncBackendMode == SyncBackendMode.LOCAL_DEMO) {
+            val nextTasks = snap.tasks.map { if (it.id == updatedTask.id) updatedTask else it }
+            val nextExceptions = if (existingOverride != null) {
+                snap.exceptions.filterNot { it.id == existingOverride.id }
+            } else {
+                snap.exceptions
+            }
+            persistAndPublish(
+                cur.persisted.copy(
+                    localDemoSnapshot = snap.copy(tasks = nextTasks, exceptions = nextExceptions)
+                ),
+                status = statusMsg
+            )
+            return null
+        }
+
+        runCloudMutation(statusMsg) { session ->
+            if (existingOverride != null) {
+                syncClient.deleteException(session, existingOverride.id)
+            }
+            syncClient.upsertTask(session, updatedTask.copy(familyId = session.familyId))
         }
         return null
     }
@@ -891,7 +1008,7 @@ class TimetableController(
             prev.currentTab == TopDestination.FAMILY && !resolvedPerms.canManageFamilyAndPin -> TopDestination.TIMETABLE
             else -> prev.currentTab
         }
-        _uiState.value = buildUiState(
+        val nextUi = buildUiState(
             persisted = nextPersisted,
             selectedDate = prev.selectedDate,
             currentTab = safeTab,
@@ -903,6 +1020,8 @@ class TimetableController(
             statusBanner = status,
             errorBanner = null
         )
+        _uiState.value = nextUi
+        onStatePersisted?.invoke(nextPersisted, nextUi.activeSnapshot)
     }
 
     private fun postError(msg: String) {

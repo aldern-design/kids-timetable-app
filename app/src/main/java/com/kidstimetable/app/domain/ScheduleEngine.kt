@@ -87,6 +87,16 @@ object ScheduleEngine {
             for (task in snapshot.tasks) {
                 if (!matchesDate(task, isoDate, dow)) continue
 
+                val weekdaySlot = if (task.scheduleType == ScheduleType.WEEKLY) {
+                    task.dayTimeOverrides[dow]?.takeIf {
+                        TimeFormatter.isValidTimeRange(it.startTime, it.endTime)
+                    }
+                } else {
+                    null
+                }
+                val baseStartForDay = weekdaySlot?.startTime ?: task.startTime
+                val baseEndForDay = weekdaySlot?.endTime ?: task.endTime
+
                 for (childId in task.childIds.distinct()) {
                     if (childFilterId != null && childId != childFilterId) continue
                     val child = childMap[childId] ?: continue
@@ -99,13 +109,13 @@ object ScheduleEngine {
                     val effectiveStart = if (exception?.type == ExceptionType.OVERRIDE && !exception.overrideStartTime.isNullOrBlank()) {
                         exception.overrideStartTime
                     } else {
-                        task.startTime
+                        baseStartForDay
                     }
 
                     val effectiveEnd = if (exception?.type == ExceptionType.OVERRIDE && !exception.overrideEndTime.isNullOrBlank()) {
                         exception.overrideEndTime
                     } else {
-                        task.endTime
+                        baseEndForDay
                     }
 
                     val effectiveResponsible = if (exception?.type == ExceptionType.OVERRIDE && exception.overrideResponsiblePerson != null) {
@@ -130,14 +140,17 @@ object ScheduleEngine {
                             title = task.title,
                             startTime = effectiveStart,
                             endTime = effectiveEnd,
-                            baseStartTime = task.startTime,
-                            baseEndTime = task.endTime,
+                            baseStartTime = baseStartForDay,
+                            baseEndTime = baseEndForDay,
                             responsiblePerson = effectiveResponsible,
                             category = task.category,
                             taskColorHex = task.colorHex,
                             notes = effectiveNotes,
                             scheduleType = task.scheduleType,
-                            appliedException = exception
+                            appliedException = exception,
+                            hasWeekdayTimeOverride = weekdaySlot != null,
+                            alertMinutesBefore = task.alertMinutesBefore,
+                            voiceReadoutEnabled = task.voiceReadoutEnabled
                         )
                     )
                 }

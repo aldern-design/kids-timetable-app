@@ -4,13 +4,18 @@ import com.kidstimetable.app.data.JsonCodec
 import com.kidstimetable.app.data.JsonStateStore
 import com.kidstimetable.app.data.LocalDemoSeed
 import com.kidstimetable.app.data.TimetableController
+import com.kidstimetable.app.domain.AlertAndDragHelper
+import com.kidstimetable.app.domain.DragUpdateScope
 import com.kidstimetable.app.domain.PinAndPermissionManager
 import com.kidstimetable.app.domain.PinVerifyResult
 import com.kidstimetable.app.domain.ScheduleEngine
+import com.kidstimetable.app.domain.SnapTimeResult
 import com.kidstimetable.app.domain.TimeFormatter
 import com.kidstimetable.app.model.AccountRole
 import com.kidstimetable.app.model.ChildProfile
 import com.kidstimetable.app.model.CloudSession
+import com.kidstimetable.app.model.DayTimeSlot
+import com.kidstimetable.app.model.DeviceViewMode
 import com.kidstimetable.app.model.ExceptionType
 import com.kidstimetable.app.model.Family
 import com.kidstimetable.app.model.FamilySnapshot
@@ -31,6 +36,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.time.DayOfWeek
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.YearMonth
 
 class KidsTimetableTest {
@@ -418,5 +424,165 @@ class KidsTimetableTest {
         } finally {
             controller.close()
         }
+    }
+
+    @Test
+    fun weeklyTask_perWeekdayCustomTimeSlots_andOverridePrecedence() {
+        val child = ChildProfile("c1", "f1", "乐乐", "#2563EB", "KD-1", 0)
+        val multiSlotTask = ScheduleTask(
+            id = "t-soccer",
+            familyId = "f1",
+            title = "足球训练",
+            childIds = listOf("c1"),
+            startTime = "16:00",
+            endTime = "17:00",
+            scheduleType = ScheduleType.WEEKLY,
+            daysOfWeek = setOf(1, 3, 6), // 周一、周三、周六不同时间
+            dayTimeOverrides = mapOf(
+                1 to DayTimeSlot("16:30", "17:30"),
+                3 to DayTimeSlot("17:15", "18:15"),
+                6 to DayTimeSlot("09:30", "11:00")
+            ),
+            alertMinutesBefore = 15,
+            voiceReadoutEnabled = true
+        )
+        // 周六临时调课到下午：单日例外优先级高于按星期设置的时间
+        val satOverride = TaskException(
+            id = "ex-sat",
+            familyId = "f1",
+            taskId = "t-soccer",
+            childId = "c1",
+            exceptionDate = "2026-12-26",
+            type = ExceptionType.OVERRIDE,
+            overrideStartTime = "15:00",
+            overrideEndTime = "16:30"
+        )
+        val snap = FamilySnapshot(
+            family = Family("f1", "测试家庭", "PR-100"),
+            children = listOf(child),
+            tasks = listOf(multiSlotTask),
+            exceptions = listOf(satOverride)
+        )
+
+        val monOcc = ScheduleEngine.expandForDate(snapshot = snap, date = LocalDate.of(2026, 12, 21)).single()
+        assertEquals("16:30", monOcc.startTime)
+        assertEquals("17:30", monOcc.endTime)
+        assertTrue(monOcc.hasWeekdayTimeOverride)
+        assertEquals(15, monOcc.alertMinutesBefore)
+        assertTrue(monOcc.voiceReadoutEnabled)
+
+        val wedOcc = ScheduleEngine.expandForDate(snapshot = snap, date = LocalDate.of(2026, 12, 23)).single()
+        assertEquals("17:15", wedOcc.startTime)
+        assertEquals("18:15", wedOcc.endTime)
+
+        val satThisWeek = ScheduleEngine.expandForDate(snapshot = snap, date = LocalDate.of(2026, 12, 26)).single()
+        assertEquals("15:00", satThisWeek.startTime)
+        assertEquals("16:30", satThisWeek.endTime)
+        assertEquals("09:30", satThisWeek.baseStartTime)
+        assertEquals("11:00", satThisWeek.baseEndTime)
+        assertTrue(satThisWeek.isOverridden)
+
+        // 下周六无单次例外，恢复周六专属时段 09:30-11:00
+        val satNextWeek = ScheduleEngine.expandForDate(snapshot = snap, date = LocalDate.of(2027, 1, 2)).single()
+        assertEquals("09:30", satNextWeek.startTime)
+        assertEquals("11:00", satNextWeek.endTime)
+        assertFalse(satNextWeek.isOverridden)
+
+        // 验证 JSON 行序列化无损保留 day_time_overrides / alert_minutes_before / voice_readout_enabled
+        val encoded = JsonCodec.encodeTaskRow(multiSlotTask)
+        val decoded = JsonCodec.decodeTaskRow(encoded)
+        assertEquals(multiSlotTask, decoded)
+    }
+
+    @Test
+    fun dayViewDragSnapAfterPrevious_preservesDuration_clampsMidnight_andUpdatesSingleOrWeeklyScope() {
+        val monday = LocalDate.of(2026, 12, 21)
+        val storeFile = File(tempFolder.newFolder(), "drag_state.json")
+        val controller = TimetableController(JsonStateStore(storeFile), initialDate = monday)
+
+        try {
+            val dayItems = ScheduleEngine.expandForDate(controller.uiState.value.activeSnapshot, monday)
+            val breakfast = dayItems.first { it.startTime == "07:30" } // 07:30 - 08:15
+            val swimLele = dayItems.first { it.title.contains("游泳") && it.childId == LocalDemoSeed.CHILD_LELE_ID } // 16:30 - 17:30 (60m)
+
+            // 1) 计算拖拽衔接：将 60 分钟游泳课拖到 07:30-08:15 早餐之后 -> 08:15-09:15
+            val snapRes = AlertAndDragHelper.computeSnapAfterPrevious(moved = swimLele, previousAbove = breakfast)
+            assertTrue(snapRes is SnapTimeResult.Success)
+            val success = snapRes as SnapTimeResult.Success
+            assertEquals("08:15", success.newStartTime)
+            assertEquals("09:15", success.newEndTime)
+
+            val rawSwim = controller.uiState.value.activeSnapshot.tasks.first { it.id == swimLele.taskId }
+            assertEquals(DragUpdateScope.NEEDS_USER_SCOPE_CHOICE, AlertAndDragHelper.resolveDragScope(rawSwim, swimLele))
+
+            // 2) 选择“仅调整当天”：仅乐乐周一变为 08:00-09:00，朵朵与下周一不受影响
+            assertNull(controller.applyDraggedOccurrenceTime(swimLele, "08:00", "09:00", singleDateOnly = true))
+            val updatedMon = ScheduleEngine.expandForDate(controller.uiState.value.activeSnapshot, monday)
+            val leleUpdated = updatedMon.first { it.taskId == swimLele.taskId && it.childId == LocalDemoSeed.CHILD_LELE_ID }
+            val duoduoSameDay = updatedMon.first { it.taskId == swimLele.taskId && it.childId == LocalDemoSeed.CHILD_DUODUO_ID }
+            assertEquals("08:00", leleUpdated.startTime)
+            assertTrue(leleUpdated.isOverridden)
+            assertEquals("16:30", duoduoSameDay.startTime)
+
+            // 3) 选择“修改每周一固定时间”：周一变为 09:00-10:00，周三仍保持 16:30-17:30
+            assertNull(controller.applyDraggedOccurrenceTime(leleUpdated, "09:00", "10:00", singleDateOnly = false))
+            val nextMon = ScheduleEngine.expandForDate(controller.uiState.value.activeSnapshot, monday.plusWeeks(1))
+                .filter { it.taskId == swimLele.taskId }
+            assertTrue(nextMon.all { it.startTime == "09:00" && it.endTime == "10:00" })
+            val wedSameWeek = ScheduleEngine.expandForDate(controller.uiState.value.activeSnapshot, monday.plusDays(2))
+                .first { it.taskId == swimLele.taskId && it.childId == LocalDemoSeed.CHILD_LELE_ID }
+            assertEquals("16:30", wedSameWeek.startTime)
+
+            // 4) 午夜边界保护：23:55 之后结束的任务拒绝顺延，23:20 结束的任务顺延截断至 23:59
+            val latePrev = breakfast.copy(startTime = "23:00", endTime = "23:20")
+            val clamped = AlertAndDragHelper.computeSnapAfterPrevious(swimLele, latePrev) as SnapTimeResult.Success
+            assertEquals("23:20", clamped.newStartTime)
+            assertEquals("23:59", clamped.newEndTime)
+
+            val midnightPrev = breakfast.copy(startTime = "23:30", endTime = "23:58")
+            assertTrue(AlertAndDragHelper.computeSnapAfterPrevious(swimLele, midnightPrev) is SnapTimeResult.Error)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun chineseTtsSpeechScript_andUpcomingAlarmPlanning() {
+        val monday = LocalDate.of(2026, 12, 21)
+        val sample = LocalDemoSeed.createSampleSnapshot(monday)
+        val swimOcc = ScheduleEngine.expandForDate(sample, monday)
+            .first { it.title.contains("游泳") && it.childId == LocalDemoSeed.CHILD_LELE_ID }
+
+        // 验证中文语音朗读脚本同时包含孩子昵称、标题、负责人及备注
+        val alarmSpeech = AlertAndDragHelper.buildSpeechText(swimOcc, isAlarmTrigger = true)
+        assertTrue(alarmSpeech.contains("乐乐"))
+        assertTrue(alarmSpeech.contains("距离开始还有10分钟"))
+        assertTrue(alarmSpeech.contains("游泳体能训练课"))
+        assertTrue(alarmSpeech.contains("爸爸接送"))
+        assertTrue(alarmSpeech.contains("备注：带好泳镜、泳帽与干毛巾"))
+
+        val tapSpeech = AlertAndDragHelper.buildSpeechText(swimOcc, isAlarmTrigger = false)
+        assertTrue(tapSpeech.contains("16:30至17:30"))
+        assertTrue(tapSpeech.contains("备注：带好泳镜、泳帽与干毛巾"))
+
+        // 验证未来提醒规划：周一 15:00 时，16:30 游泳课（提前 10 分钟 -> 16:20 触发）应排入队列
+        val now = LocalDateTime.of(2026, 12, 21, 15, 0)
+        val parentState = PersistedAppState(localDemoSnapshot = sample)
+        val parentAlarms = AlertAndDragHelper.computeUpcomingAlarms(parentState, sample, now)
+        assertTrue(parentAlarms.isNotEmpty())
+        val firstSwimAlarm = parentAlarms.first { it.occurrence.date == "2026-12-21" && it.occurrence.childId == LocalDemoSeed.CHILD_LELE_ID }
+        assertTrue(firstSwimAlarm.occurrence.title.contains("游泳"))
+
+        // 若处于「朵朵」儿童只读模式，则只为朵朵本人规划提醒，不混入其他孩子无该安排的项
+        val duoduoKidsMode = parentState.copy(
+            deviceViewMode = DeviceViewMode.KIDS_MODE_ON_PARENT_DEVICE,
+            lockedChildIdOnParentDevice = LocalDemoSeed.CHILD_DUODUO_ID
+        )
+        val duoduoAlarms = AlertAndDragHelper.computeUpcomingAlarms(duoduoKidsMode, sample, now)
+        assertTrue(duoduoAlarms.all { it.occurrence.childId == LocalDemoSeed.CHILD_DUODUO_ID })
+
+        // 关闭本机提醒开关后，规划列表应为空
+        val mutedState = parentState.copy(deviceAlertsEnabled = false)
+        assertTrue(AlertAndDragHelper.computeUpcomingAlarms(mutedState, sample, now).isEmpty())
     }
 }

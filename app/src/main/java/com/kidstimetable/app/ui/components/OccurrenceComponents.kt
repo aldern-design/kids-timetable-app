@@ -59,6 +59,8 @@ fun TimetableTopBar(
     onToggleTimeFormat: () -> Unit,
     onToggleShowAll24Hours: () -> Unit,
     onTogglePhoneWeekLayout: () -> Unit,
+    onToggleDeviceAlerts: () -> Unit = {},
+    onToggleDeviceVoiceReadout: () -> Unit = {},
     onRequestEnterKidsMode: () -> Unit,
     onRequestUnlockParentMode: () -> Unit
 ) {
@@ -303,6 +305,32 @@ fun TimetableTopBar(
                             )
                         }
 
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (state.persisted.deviceAlertsEnabled) "✓ 本机提醒通知"
+                                    else "本机提醒通知"
+                                )
+                            },
+                            onClick = {
+                                overflowMenuOpen = false
+                                onToggleDeviceAlerts()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (state.persisted.deviceVoiceReadoutEnabled) "✓ 本机自动语音播报"
+                                    else "本机自动语音播报"
+                                )
+                            },
+                            onClick = {
+                                overflowMenuOpen = false
+                                onToggleDeviceVoiceReadout()
+                            }
+                        )
+
                         if (perms.canSwitchToKidsModeOnDevice) {
                             HorizontalDivider()
                             DropdownMenuItem(
@@ -416,7 +444,9 @@ fun OccurrenceCard(
     timeFormat: TimeDisplayFormat,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    compact: Boolean = false
+    compact: Boolean = false,
+    isDragging: Boolean = false,
+    dragHandleModifier: Modifier? = null
 ) {
     val childColor = parseHexColor(occurrence.childColorHex)
     val taskAccent = parseHexColor(occurrence.taskColorHex, childColor)
@@ -428,13 +458,21 @@ fun OccurrenceCard(
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(10.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (occurrence.isOverridden) Color(0xFFFFFBEB) else MaterialTheme.colorScheme.surface
+            containerColor = when {
+                isDragging -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                occurrence.isOverridden -> Color(0xFFFFFBEB)
+                else -> MaterialTheme.colorScheme.surface
+            }
         ),
         border = BorderStroke(
-            width = 1.dp,
-            color = if (occurrence.isOverridden) Color(0xFFF59E0B) else childColor.copy(alpha = 0.28f)
+            width = if (isDragging) 1.5.dp else 1.dp,
+            color = when {
+                isDragging -> MaterialTheme.colorScheme.primary
+                occurrence.isOverridden -> Color(0xFFF59E0B)
+                else -> childColor.copy(alpha = 0.28f)
+            }
         ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp)
+        elevation = CardDefaults.cardElevation(defaultElevation = if (isDragging) 3.dp else 0.5.dp)
     ) {
         Row(
             modifier = Modifier
@@ -458,7 +496,7 @@ fun OccurrenceCard(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Text(
                             text = TimeFormatter.formatRange(occurrence.startTime, occurrence.endTime, timeFormat),
@@ -487,6 +525,12 @@ fun OccurrenceCard(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                        if (occurrence.alertMinutesBefore != null) {
+                            Text(
+                                text = if (occurrence.voiceReadoutEnabled) "🔊" else "🔔",
+                                fontSize = 11.sp
+                            )
+                        }
                     }
 
                     Surface(
@@ -511,6 +555,23 @@ fun OccurrenceCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+
+            if (dragHandleModifier != null) {
+                Spacer(modifier = Modifier.width(6.dp))
+                Surface(
+                    modifier = dragHandleModifier,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    shape = RoundedCornerShape(6.dp)
+                ) {
+                    Text(
+                        text = "≡",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                    )
+                }
             }
         }
     }

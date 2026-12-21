@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,11 +35,19 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -69,7 +78,8 @@ fun DayTimetableView(
     canEdit: Boolean,
     isWideScreen: Boolean,
     onClickOccurrence: (ExpandedOccurrence) -> Unit,
-    onRequestAddAtDate: (LocalDate) -> Unit
+    onRequestAddAtDate: (LocalDate) -> Unit,
+    onMoveOccurrenceAfter: (moved: ExpandedOccurrence, previous: ExpandedOccurrence) -> Unit = { _, _ -> }
 ) {
     val occurrences = remember(snapshot, selectedDate, childFilterId) {
         ScheduleEngine.expandForDate(snapshot, selectedDate, childFilterId)
@@ -92,23 +102,38 @@ fun DayTimetableView(
                     onAdd = { onRequestAddAtDate(selectedDate) }
                 )
             } else {
+                if (canEdit && occurrences.size >= 2) {
+                    Text(
+                        text = "提示：按住卡片右侧 ≡ 上下拖动，松手可衔接在上方任务结束后开始",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 4.dp, bottom = 6.dp)
+                    )
+                }
                 HourByHourTimelineList(
                     occurrences = occurrences,
                     timeFormat = timeFormat,
                     showEmptyHours = showAll24Hours,
-                    onClickOccurrence = onClickOccurrence
+                    canDrag = canEdit && occurrences.size >= 2,
+                    onClickOccurrence = onClickOccurrence,
+                    onMoveOccurrenceAfter = onMoveOccurrenceAfter
                 )
             }
         }
     }
 }
 
+private fun occurrenceRowKey(occ: ExpandedOccurrence): String =
+    "${occ.taskId}|${occ.childId}|${occ.date}"
+
 @Composable
 private fun HourByHourTimelineList(
     occurrences: List<ExpandedOccurrence>,
     timeFormat: TimeDisplayFormat,
     showEmptyHours: Boolean,
-    onClickOccurrence: (ExpandedOccurrence) -> Unit
+    canDrag: Boolean,
+    onClickOccurrence: (ExpandedOccurrence) -> Unit,
+    onMoveOccurrenceAfter: (moved: ExpandedOccurrence, previous: ExpandedOccurrence) -> Unit
 ) {
     val groupedByHour = remember(occurrences) {
         occurrences.groupBy { (it.startMinutesOfDay / 60).coerceIn(0, 23) }
@@ -116,6 +141,10 @@ private fun HourByHourTimelineList(
     val hoursToDisplay = remember(groupedByHour, showEmptyHours) {
         if (showEmptyHours) (0..23).toList() else groupedByHour.keys.sorted()
     }
+
+    val cardBoundsInRoot = remember(occurrences) { mutableStateMapOf<String, Pair<Float, Float>>() }
+    var draggingKey by remember { mutableStateOf<String?>(null) }
+    var targetPreviousKey by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -152,11 +181,89 @@ private fun HourByHourTimelineList(
                         )
                     } else {
                         itemsInHour.forEach { occ ->
+                            val rowKey = occurrenceRowKey(occ)
+                            var handleTopRootY by remember(rowKey) { mutableFloatStateOf(0f) }
+                            val dragMod = if (canDrag) {
+                                Modifier
+                                    .onGloballyPositioned { coords ->
+                                        handleTopRootY = coords.positionInRoot().y
+                                    }
+                                    .pointerInput(rowKey, occurrences) {
+                                        var fingerRootY = 0f
+                                        var accumDy = 0f
+                                        detectDragGestures(
+                                            onDragStart = { startOffset ->
+                                                fingerRootY = handleTopRootY + startOffset.y
+                                                accumDy = 0f
+                                                draggingKey = rowKey
+                                                targetPreviousKey = null
+                                            },
+                                            onDragCancel = {
+                                                draggingKey = null
+                                                targetPreviousKey = null
+                                            },
+                                            onDragEnd = {
+                                                val moved = occurrences.firstOrNull { occurrenceRowKey(it) == draggingKey }
+                                                val prev = occurrences.firstOrNull { occurrenceRowKey(it) == targetPreviousKey }
+                                                draggingKey = null
+                                                targetPreviousKey = null
+                                                if (moved != null && prev != null &&
+                                                    occurrenceRowKey(moved) != occurrenceRowKey(prev)
+                                                ) {
+                                                    onMoveOccurrenceAfter(moved, prev)
+                                                }
+                                            },
+                                            onDrag = { change, dragAmount ->
+                                                change.consume()
+                                                accumDy += dragAmount.y
+                                                fingerRootY += dragAmount.y
+                                                if (kotlin.math.abs(accumDy) >= 14f) {
+                                                    val candidate = occurrences
+                                                        .filter { occurrenceRowKey(it) != rowKey }
+                                                        .mapNotNull { other ->
+                                                            val b = cardBoundsInRoot[occurrenceRowKey(other)]
+                                                                ?: return@mapNotNull null
+                                                            other to ((b.first + b.second) * 0.5f)
+                                                        }
+                                                        .filter { (_, midY) -> midY <= fingerRootY }
+                                                        .maxByOrNull { (_, midY) -> midY }
+                                                        ?.first
+                                                    targetPreviousKey = candidate?.let { occurrenceRowKey(it) }
+                                                }
+                                            }
+                                        )
+                                    }
+                            } else {
+                                null
+                            }
+
                             OccurrenceCard(
                                 occurrence = occ,
                                 timeFormat = timeFormat,
-                                onClick = { onClickOccurrence(occ) }
+                                onClick = { onClickOccurrence(occ) },
+                                isDragging = draggingKey == rowKey,
+                                dragHandleModifier = dragMod,
+                                modifier = Modifier.onGloballyPositioned { coords ->
+                                    val top = coords.positionInRoot().y
+                                    cardBoundsInRoot[rowKey] = top to (top + coords.size.height)
+                                }
                             )
+
+                            if (draggingKey != null && targetPreviousKey == rowKey) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "↳ 松手衔接在「${occ.title}」结束（${TimeFormatter.formatTime(occ.endTime, timeFormat)}）之后开始",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }

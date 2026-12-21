@@ -1,10 +1,15 @@
 package com.kidstimetable.app
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +33,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,18 +43,26 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
+import com.kidstimetable.app.alerts.AlarmScheduler
+import com.kidstimetable.app.alerts.ChineseTtsSpeaker
 import com.kidstimetable.app.data.JsonStateStore
 import com.kidstimetable.app.data.TimetableController
 import com.kidstimetable.app.data.TopDestination
+import com.kidstimetable.app.domain.AlertAndDragHelper
+import com.kidstimetable.app.domain.DragUpdateScope
+import com.kidstimetable.app.domain.SnapTimeResult
 import com.kidstimetable.app.model.CalendarViewType
 import com.kidstimetable.app.model.ExceptionType
 import com.kidstimetable.app.model.ExpandedOccurrence
 import com.kidstimetable.app.model.ScheduleTask
 import com.kidstimetable.app.ui.components.CompactDateBar
+import com.kidstimetable.app.ui.components.DragTimeScopeChoiceDialog
 import com.kidstimetable.app.ui.components.EnterKidsModeDialog
 import com.kidstimetable.app.ui.components.OccurrenceDetailAndExceptionDialog
 import com.kidstimetable.app.ui.components.TaskEditorDialog
@@ -64,12 +78,23 @@ import com.kidstimetable.app.ui.theme.KidsTimetableTheme
 import java.io.File
 import java.time.LocalDate
 
+private data class PendingDragMove(
+    val moved: ExpandedOccurrence,
+    val previousTitle: String,
+    val newStartTime: String,
+    val newEndTime: String
+)
+
 class TimetableAppViewModel(application: Application) : AndroidViewModel(application) {
     val controller = TimetableController(
-        stateStore = JsonStateStore(File(application.filesDir, "kids_timetable_state.json"))
+        stateStore = JsonStateStore(File(application.filesDir, "kids_timetable_state.json")),
+        onStatePersisted = { persisted, snapshot ->
+            runCatching { AlarmScheduler.syncAlarms(application, persisted, snapshot) }
+        }
     )
 
     override fun onCleared() {
+        ChineseTtsSpeaker.stop()
         controller.close()
         super.onCleared()
     }
@@ -92,6 +117,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun KidsTimetableRoot(controller: TimetableController) {
     val state by controller.uiState.collectAsState()
+    val context = LocalContext.current
     val config = LocalConfiguration.current
     val isTabletWide = config.screenWidthDp >= 720
 
@@ -99,8 +125,60 @@ fun KidsTimetableRoot(controller: TimetableController) {
     var editingTask by remember { mutableStateOf<ScheduleTask?>(null) }
     var defaultEditorDate by remember { mutableStateOf<LocalDate?>(null) }
     var activeOccurrence by remember { mutableStateOf<ExpandedOccurrence?>(null) }
+    var pendingDragMove by remember { mutableStateOf<PendingDragMove?>(null) }
     var showEnterKidsDialog by remember { mutableStateOf(false) }
     var showUnlockPinDialog by remember { mutableStateOf(false) }
+    var notifPermissionRequested by remember { mutableStateOf(false) }
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+        onResult = { }
+    )
+    val hasConfiguredAlerts = remember(state.activeSnapshot.tasks) {
+        state.activeSnapshot.tasks.any { it.alertMinutesBefore != null }
+    }
+    LaunchedEffect(state.persisted.deviceAlertsEnabled, hasConfiguredAlerts) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            state.persisted.deviceAlertsEnabled &&
+            hasConfiguredAlerts &&
+            !notifPermissionRequested &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermissionRequested = true
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    val handleDragDropAfter: (ExpandedOccurrence, ExpandedOccurrence) -> Unit = { moved, previous ->
+        when (val snapRes = AlertAndDragHelper.computeSnapAfterPrevious(moved, previous)) {
+            is SnapTimeResult.Error -> controller.postUserError(snapRes.message)
+            is SnapTimeResult.Success -> {
+                val rawTask = state.activeSnapshot.tasks.firstOrNull { it.id == moved.taskId }
+                if (rawTask != null) {
+                    when (AlertAndDragHelper.resolveDragScope(rawTask, moved)) {
+                        DragUpdateScope.DIRECT_SINGLE_TASK -> {
+                            val err = controller.applyDraggedOccurrenceTime(
+                                occurrence = moved,
+                                newStartTime = snapRes.newStartTime,
+                                newEndTime = snapRes.newEndTime,
+                                singleDateOnly = false
+                            )
+                            if (err != null) controller.postUserError(err)
+                        }
+                        DragUpdateScope.NEEDS_USER_SCOPE_CHOICE -> {
+                            pendingDragMove = PendingDragMove(
+                                moved = moved,
+                                previousTitle = previous.title,
+                                newStartTime = snapRes.newStartTime,
+                                newEndTime = snapRes.newEndTime
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     val availableDestinations = remember(state.permissions.canManageFamilyAndPin) {
         if (state.permissions.canManageFamilyAndPin) {
@@ -161,6 +239,7 @@ fun KidsTimetableRoot(controller: TimetableController) {
                             showTaskEditor = true
                         },
                         onSelectOccurrence = { activeOccurrence = it },
+                        onDragMoveAfter = handleDragDropAfter,
                         onRequestEnterKidsMode = { showEnterKidsDialog = true },
                         onRequestUnlockParentMode = { showUnlockPinDialog = true }
                     )
@@ -242,6 +321,7 @@ fun KidsTimetableRoot(controller: TimetableController) {
                             showTaskEditor = true
                         },
                         onSelectOccurrence = { activeOccurrence = it },
+                        onDragMoveAfter = handleDragDropAfter,
                         onRequestEnterKidsMode = { showEnterKidsDialog = true },
                         onRequestUnlockParentMode = { showUnlockPinDialog = true }
                     )
@@ -276,6 +356,10 @@ fun KidsTimetableRoot(controller: TimetableController) {
             canEdit = state.permissions.canEditSchedule,
             timeFormat = state.persisted.timeDisplayFormat,
             onDismiss = { activeOccurrence = null },
+            onSpeakOccurrence = {
+                val speech = AlertAndDragHelper.buildSpeechText(selectedOcc, isAlarmTrigger = false)
+                ChineseTtsSpeaker.speak(context, speech)
+            },
             onSkipSingleOccurrence = { notes ->
                 controller.saveSingleOccurrenceException(
                     taskId = selectedOcc.taskId,
@@ -317,6 +401,38 @@ fun KidsTimetableRoot(controller: TimetableController) {
         )
     }
 
+    val pendingMove = pendingDragMove
+    if (pendingMove != null) {
+        DragTimeScopeChoiceDialog(
+            movedOccurrence = pendingMove.moved,
+            previousTitle = pendingMove.previousTitle,
+            newStartTime = pendingMove.newStartTime,
+            newEndTime = pendingMove.newEndTime,
+            timeFormat = state.persisted.timeDisplayFormat,
+            onApplySingleDateOnly = {
+                val err = controller.applyDraggedOccurrenceTime(
+                    occurrence = pendingMove.moved,
+                    newStartTime = pendingMove.newStartTime,
+                    newEndTime = pendingMove.newEndTime,
+                    singleDateOnly = true
+                )
+                if (err != null) controller.postUserError(err)
+                pendingDragMove = null
+            },
+            onApplyWeeklyWeekday = {
+                val err = controller.applyDraggedOccurrenceTime(
+                    occurrence = pendingMove.moved,
+                    newStartTime = pendingMove.newStartTime,
+                    newEndTime = pendingMove.newEndTime,
+                    singleDateOnly = false
+                )
+                if (err != null) controller.postUserError(err)
+                pendingDragMove = null
+            },
+            onDismiss = { pendingDragMove = null }
+        )
+    }
+
     if (showEnterKidsDialog) {
         EnterKidsModeDialog(
             children = state.activeSnapshot.children,
@@ -347,6 +463,7 @@ private fun MainScreenBody(
     controller: TimetableController,
     onOpenNewTask: (LocalDate) -> Unit,
     onSelectOccurrence: (ExpandedOccurrence) -> Unit,
+    onDragMoveAfter: (ExpandedOccurrence, ExpandedOccurrence) -> Unit,
     onRequestEnterKidsMode: () -> Unit,
     onRequestUnlockParentMode: () -> Unit
 ) {
@@ -359,6 +476,8 @@ private fun MainScreenBody(
             onToggleTimeFormat = { controller.toggleTimeDisplayFormat() },
             onToggleShowAll24Hours = { controller.toggleShowAll24Hours() },
             onTogglePhoneWeekLayout = { controller.togglePhoneWeekLayout() },
+            onToggleDeviceAlerts = { controller.toggleDeviceAlertsEnabled() },
+            onToggleDeviceVoiceReadout = { controller.toggleDeviceVoiceReadoutEnabled() },
             onRequestEnterKidsMode = onRequestEnterKidsMode,
             onRequestUnlockParentMode = onRequestUnlockParentMode
         )
@@ -411,7 +530,8 @@ private fun MainScreenBody(
                             canEdit = state.permissions.canEditSchedule,
                             isWideScreen = isWideScreen,
                             onClickOccurrence = onSelectOccurrence,
-                            onRequestAddAtDate = onOpenNewTask
+                            onRequestAddAtDate = onOpenNewTask,
+                            onMoveOccurrenceAfter = onDragMoveAfter
                         )
                         CalendarViewType.WEEK -> WeekTimetableView(
                             snapshot = state.activeSnapshot,

@@ -2,6 +2,7 @@ package com.kidstimetable.app.data
 
 import com.kidstimetable.app.domain.TimeFormatter
 import com.kidstimetable.app.model.ChildProfile
+import com.kidstimetable.app.model.DayTimeSlot
 import com.kidstimetable.app.model.ExceptionType
 import com.kidstimetable.app.model.Family
 import com.kidstimetable.app.model.FamilySnapshot
@@ -75,7 +76,9 @@ object LocalDemoSeed {
                 responsiblePerson = "爸爸接送",
                 category = "运动",
                 colorHex = "#059669",
-                notes = "带好泳镜、泳帽与干毛巾"
+                notes = "带好泳镜、泳帽与干毛巾",
+                alertMinutesBefore = 10,
+                voiceReadoutEnabled = true
             ),
             ScheduleTask(
                 id = "00000000-0000-0000-0000-000000001003",
@@ -89,7 +92,9 @@ object LocalDemoSeed {
                 responsiblePerson = "妈妈陪练",
                 category = "艺术",
                 colorHex = "#DB2777",
-                notes = "先慢练音阶10分钟再弹练习曲"
+                notes = "先慢练音阶10分钟再弹练习曲",
+                alertMinutesBefore = 5,
+                voiceReadoutEnabled = false
             ),
             ScheduleTask(
                 id = "00000000-0000-0000-0000-000000001004",
@@ -100,6 +105,10 @@ object LocalDemoSeed {
                 endTime = "11:30",
                 scheduleType = ScheduleType.WEEKLY,
                 daysOfWeek = setOf(6, 7),
+                dayTimeOverrides = mapOf(
+                    6 to DayTimeSlot("10:00", "11:30"),
+                    7 to DayTimeSlot("14:30", "16:00")
+                ),
                 responsiblePerson = "爸爸辅导",
                 category = "学习",
                 colorHex = "#2563EB",

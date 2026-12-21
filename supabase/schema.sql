@@ -54,6 +54,7 @@ create table if not exists public.schedule_tasks (
     end_time text not null check (end_time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'),
     schedule_type text not null check (schedule_type in ('WEEKLY', 'SINGLE_DATE')),
     days_of_week integer[] not null default '{}',
+    day_time_overrides jsonb not null default '{}'::jsonb,
     single_date date,
     start_date date,
     end_date date,
@@ -61,10 +62,17 @@ create table if not exists public.schedule_tasks (
     category text not null default '学习',
     color_hex text not null default '#2563EB',
     notes text not null default '',
+    alert_minutes_before integer,
+    voice_readout_enabled boolean not null default false,
     updated_by uuid references auth.users(id) on delete set null,
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now()
 );
+
+-- v1.2.0 增量字段幂等升级（兼容已初始化旧版数据库）
+alter table public.schedule_tasks add column if not exists day_time_overrides jsonb not null default '{}'::jsonb;
+alter table public.schedule_tasks add column if not exists alert_minutes_before integer;
+alter table public.schedule_tasks add column if not exists voice_readout_enabled boolean not null default false;
 
 -- 5. 单日单孩例外表 (task_exceptions)
 -- 按 (task_id, child_id, exception_date) 唯一标识，只影响指定孩子指定日期，不影响兄弟姐妹与其他重复周

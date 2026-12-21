@@ -3,6 +3,7 @@ package com.kidstimetable.app.data
 import com.kidstimetable.app.model.AccountRole
 import com.kidstimetable.app.model.ChildProfile
 import com.kidstimetable.app.model.CloudSession
+import com.kidstimetable.app.model.DayTimeSlot
 import com.kidstimetable.app.model.DeviceViewMode
 import com.kidstimetable.app.model.ExceptionType
 import com.kidstimetable.app.model.Family
@@ -61,6 +62,8 @@ object JsonCodec {
         put("deviceViewMode", state.deviceViewMode.name)
         put("lockedChildIdOnParentDevice", state.lockedChildIdOnParentDevice ?: JSONObject.NULL)
         put("selectedChildFilterId", state.selectedChildFilterId ?: JSONObject.NULL)
+        put("deviceAlertsEnabled", state.deviceAlertsEnabled)
+        put("deviceVoiceReadoutEnabled", state.deviceVoiceReadoutEnabled)
         put("pinGuard", encodePinGuard(state.pinGuard))
         put("cloudSession", encodeCloudSession(state.cloudSession))
         put("localDemoSnapshot", encodeSnapshot(state.localDemoSnapshot))
@@ -92,6 +95,8 @@ object JsonCodec {
             }.getOrDefault(DeviceViewMode.PARENT_MODE),
             lockedChildIdOnParentDevice = obj.optNullableString("lockedChildIdOnParentDevice"),
             selectedChildFilterId = obj.optNullableString("selectedChildFilterId"),
+            deviceAlertsEnabled = obj.optBoolean("deviceAlertsEnabled", true),
+            deviceVoiceReadoutEnabled = obj.optBoolean("deviceVoiceReadoutEnabled", true),
             pinGuard = obj.optJSONObject("pinGuard")?.let { decodePinGuard(it) } ?: PinGuardState(),
             cloudSession = obj.optJSONObject("cloudSession")?.let { decodeCloudSession(it) } ?: CloudSession(),
             localDemoSnapshot = demoSnapshot,
@@ -209,6 +214,20 @@ object JsonCodec {
         put("end_time", task.endTime)
         put("schedule_type", task.scheduleType.name)
         put("days_of_week", JSONArray(task.daysOfWeek.sorted()))
+        put(
+            "day_time_overrides",
+            JSONObject().apply {
+                task.dayTimeOverrides.toSortedMap().forEach { (dow, slot) ->
+                    put(
+                        dow.toString(),
+                        JSONObject().apply {
+                            put("start_time", slot.startTime)
+                            put("end_time", slot.endTime)
+                        }
+                    )
+                }
+            }
+        )
         put("single_date", task.singleDate ?: JSONObject.NULL)
         put("start_date", task.startDate ?: JSONObject.NULL)
         put("end_date", task.endDate ?: JSONObject.NULL)
@@ -216,11 +235,37 @@ object JsonCodec {
         put("category", task.category)
         put("color_hex", task.colorHex)
         put("notes", task.notes)
+        put("alert_minutes_before", task.alertMinutesBefore ?: JSONObject.NULL)
+        put("voice_readout_enabled", task.voiceReadoutEnabled)
     }
 
     fun decodeTaskRow(obj: JSONObject): ScheduleTask {
         val childIdsArr = obj.optJSONArray("child_ids") ?: JSONArray()
         val daysArr = obj.optJSONArray("days_of_week") ?: JSONArray()
+        val overridesObj = obj.optJSONObject("day_time_overrides")
+            ?: obj.optNullableString("day_time_overrides")?.let { raw ->
+                runCatching { JSONObject(raw) }.getOrNull()
+            }
+        val dayOverrides = mutableMapOf<Int, DayTimeSlot>()
+        if (overridesObj != null) {
+            val keys = overridesObj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val dow = key.toIntOrNull() ?: continue
+                if (dow !in 1..7) continue
+                val slotObj = overridesObj.optJSONObject(key) ?: continue
+                val st = slotObj.optString("start_time", "").take(5)
+                val et = slotObj.optString("end_time", "").take(5)
+                if (st.isNotBlank() && et.isNotBlank()) {
+                    dayOverrides[dow] = DayTimeSlot(st, et)
+                }
+            }
+        }
+        val alertMinutes = if (!obj.has("alert_minutes_before") || obj.isNull("alert_minutes_before")) {
+            null
+        } else {
+            obj.optInt("alert_minutes_before", -1).takeIf { it >= 0 }
+        }
 
         return ScheduleTask(
             id = obj.getString("id"),
@@ -233,13 +278,16 @@ object JsonCodec {
                 ScheduleType.valueOf(obj.optString("schedule_type", ScheduleType.WEEKLY.name))
             }.getOrDefault(ScheduleType.WEEKLY),
             daysOfWeek = (0 until daysArr.length()).map { daysArr.getInt(it) }.toSet(),
+            dayTimeOverrides = dayOverrides,
             singleDate = obj.optNullableString("single_date"),
             startDate = obj.optNullableString("start_date"),
             endDate = obj.optNullableString("end_date"),
             responsiblePerson = obj.optString("responsible_person", ""),
             category = obj.optString("category", "学习"),
             colorHex = obj.optString("color_hex", "#2563EB"),
-            notes = obj.optString("notes", "")
+            notes = obj.optString("notes", ""),
+            alertMinutesBefore = alertMinutes,
+            voiceReadoutEnabled = obj.optBoolean("voice_readout_enabled", false)
         )
     }
 

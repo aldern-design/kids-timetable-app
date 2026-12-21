@@ -272,11 +272,32 @@ class SupabaseSyncClient(
         val row = JsonCodec.encodeTaskRow(task).apply {
             if (session.userId.isNotBlank()) put("updated_by", session.userId)
         }
-        val req = authedBuilder(session, "$base/rest/v1/schedule_tasks?on_conflict=id")
-            .header("Prefer", "resolution=merge-duplicates,return=minimal")
-            .post(row.toString().toRequestBody(jsonMediaType))
-            .build()
-        executeChecked(req)
+        val url = "$base/rest/v1/schedule_tasks?on_conflict=id"
+        try {
+            val req = authedBuilder(session, url)
+                .header("Prefer", "resolution=merge-duplicates,return=minimal")
+                .post(row.toString().toRequestBody(jsonMediaType))
+                .build()
+            executeChecked(req)
+        } catch (err: IllegalStateException) {
+            val msg = err.message.orEmpty()
+            val missingV12Columns = msg.contains("day_time_overrides", ignoreCase = true) ||
+                msg.contains("alert_minutes_before", ignoreCase = true) ||
+                msg.contains("voice_readout_enabled", ignoreCase = true) ||
+                msg.contains("schema cache", ignoreCase = true)
+            if (!missingV12Columns) throw err
+
+            val legacyRow = JSONObject(row.toString()).apply {
+                remove("day_time_overrides")
+                remove("alert_minutes_before")
+                remove("voice_readout_enabled")
+            }
+            val fallbackReq = authedBuilder(session, url)
+                .header("Prefer", "resolution=merge-duplicates,return=minimal")
+                .post(legacyRow.toString().toRequestBody(jsonMediaType))
+                .build()
+            executeChecked(fallbackReq)
+        }
     }
 
     fun deleteTask(session: CloudSession, taskId: String) {

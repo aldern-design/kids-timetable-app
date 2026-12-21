@@ -51,6 +51,11 @@ data class ChildProfile(
     val sortOrder: Int = 0
 )
 
+data class DayTimeSlot(
+    val startTime: String,
+    val endTime: String
+)
+
 data class ScheduleTask(
     val id: String,
     val familyId: String,
@@ -60,13 +65,16 @@ data class ScheduleTask(
     val endTime: String,
     val scheduleType: ScheduleType,
     val daysOfWeek: Set<Int> = emptySet(),
+    val dayTimeOverrides: Map<Int, DayTimeSlot> = emptyMap(),
     val singleDate: String? = null,
     val startDate: String? = null,
     val endDate: String? = null,
     val responsiblePerson: String = "",
     val category: String = "学习",
     val colorHex: String = "#2563EB",
-    val notes: String = ""
+    val notes: String = "",
+    val alertMinutesBefore: Int? = null,
+    val voiceReadoutEnabled: Boolean = false
 )
 
 data class TaskException(
@@ -98,7 +106,10 @@ data class ExpandedOccurrence(
     val taskColorHex: String,
     val notes: String,
     val scheduleType: ScheduleType,
-    val appliedException: TaskException? = null
+    val appliedException: TaskException? = null,
+    val hasWeekdayTimeOverride: Boolean = false,
+    val alertMinutesBefore: Int? = null,
+    val voiceReadoutEnabled: Boolean = false
 ) {
     val startMinutesOfDay: Int
         get() = parseMinutesOfDay(startTime)
@@ -168,6 +179,8 @@ data class PersistedAppState(
     val deviceViewMode: DeviceViewMode = DeviceViewMode.PARENT_MODE,
     val lockedChildIdOnParentDevice: String? = null,
     val selectedChildFilterId: String? = null,
+    val deviceAlertsEnabled: Boolean = true,
+    val deviceVoiceReadoutEnabled: Boolean = true,
     val pinGuard: PinGuardState = PinGuardState(),
     val cloudSession: CloudSession = CloudSession(),
     val localDemoSnapshot: FamilySnapshot,
@@ -175,6 +188,15 @@ data class PersistedAppState(
 )
 
 object PresetPalette {
+    val alertLeadOptions: List<Pair<Int?, String>> = listOf(
+        null to "不提醒",
+        0 to "准点提醒",
+        5 to "提前 5 分钟",
+        10 to "提前 10 分钟",
+        15 to "提前 15 分钟",
+        30 to "提前 30 分钟"
+    )
+
     val childColors = listOf(
         "#2563EB" to "晴空蓝",
         "#DB2777" to "珊瑚粉",

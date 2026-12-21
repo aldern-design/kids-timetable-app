@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kidstimetable.app.domain.TimeFormatter
 import com.kidstimetable.app.model.ChildProfile
+import com.kidstimetable.app.model.DayTimeSlot
 import com.kidstimetable.app.model.ExpandedOccurrence
 import com.kidstimetable.app.model.PresetPalette
 import com.kidstimetable.app.model.ScheduleTask
@@ -90,6 +91,12 @@ fun TaskEditorDialog(
                 ?: setOf(defaultDate.dayOfWeek.value)
         )
     }
+    var usePerDayTimes by remember {
+        mutableStateOf(initialTask?.dayTimeOverrides?.isNotEmpty() == true)
+    }
+    var dayTimeOverrides by remember {
+        mutableStateOf(initialTask?.dayTimeOverrides.orEmpty())
+    }
     var singleDate by remember { mutableStateOf(initialTask?.singleDate ?: defaultDate.toString()) }
     var startDateBound by remember { mutableStateOf(initialTask?.startDate.orEmpty()) }
     var endDateBound by remember { mutableStateOf(initialTask?.endDate.orEmpty()) }
@@ -97,6 +104,8 @@ fun TaskEditorDialog(
     var colorHex by remember { mutableStateOf(initialTask?.colorHex ?: "#2563EB") }
     var responsiblePerson by remember { mutableStateOf(initialTask?.responsiblePerson.orEmpty()) }
     var notes by remember { mutableStateOf(initialTask?.notes.orEmpty()) }
+    var alertMinutesBefore by remember { mutableStateOf(initialTask?.alertMinutesBefore) }
+    var voiceReadoutEnabled by remember { mutableStateOf(initialTask?.voiceReadoutEnabled ?: false) }
     var localError by remember { mutableStateOf<String?>(null) }
 
     val hasInitialOptional = remember(initialTask) {
@@ -113,6 +122,7 @@ fun TaskEditorDialog(
     var showChildrenPicker by remember { mutableStateOf(false) }
     var showWeekdaysPicker by remember { mutableStateOf(false) }
     var repeatTypeMenuOpen by remember { mutableStateOf(false) }
+    var alertMenuOpen by remember { mutableStateOf(false) }
     var categoryMenuOpen by remember { mutableStateOf(false) }
     var activeDateTarget by remember { mutableStateOf<DatePickerTarget?>(null) }
 
@@ -163,34 +173,36 @@ fun TaskEditorDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                // 3. 时间段（开始 / 结束 下拉选择）
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    TimeSlotDropdownField(
-                        label = "开始时间",
-                        hhMm = startTime,
-                        timeFormat = timeFormat,
-                        onSelectTime = { nextStart ->
-                            startTime = nextStart
-                            localError = null
-                            if (TimeFormatter.parseMinutes(nextStart) >= TimeFormatter.parseMinutes(endTime)) {
-                                endTime = TimeFormatter.plusMinutesClamped(nextStart, 60)
-                            }
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                    TimeSlotDropdownField(
-                        label = "结束时间",
-                        hhMm = endTime,
-                        timeFormat = timeFormat,
-                        onSelectTime = { nextEnd ->
-                            endTime = nextEnd
-                            localError = null
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
+                // 3. 时间段（若未启用按星期分别设置，则显示统一开始/结束下拉框）
+                if (!(scheduleType == ScheduleType.WEEKLY && selectedDays.size >= 2 && usePerDayTimes)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        TimeSlotDropdownField(
+                            label = "开始时间",
+                            hhMm = startTime,
+                            timeFormat = timeFormat,
+                            onSelectTime = { nextStart ->
+                                startTime = nextStart
+                                localError = null
+                                if (TimeFormatter.parseMinutes(nextStart) >= TimeFormatter.parseMinutes(endTime)) {
+                                    endTime = TimeFormatter.plusMinutesClamped(nextStart, 60)
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        TimeSlotDropdownField(
+                            label = "结束时间",
+                            hhMm = endTime,
+                            timeFormat = timeFormat,
+                            onSelectTime = { nextEnd ->
+                                endTime = nextEnd
+                                localError = null
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
 
                 // 4. 重复方式下拉 + 多选星期 / 单次日期
@@ -240,6 +252,142 @@ fun TaskEditorDialog(
                             onClick = { activeDateTarget = DatePickerTarget.SINGLE_DATE },
                             modifier = Modifier.weight(0.58f)
                         )
+                    }
+                }
+
+                // 4b. 多天重复时支持“每天不同起止时间”
+                if (scheduleType == ScheduleType.WEEKLY && selectedDays.size >= 2) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                val next = !usePerDayTimes
+                                usePerDayTimes = next
+                                if (next) {
+                                    val seeded = dayTimeOverrides.toMutableMap()
+                                    selectedDays.forEach { dow ->
+                                        seeded.putIfAbsent(dow, DayTimeSlot(startTime, endTime))
+                                    }
+                                    dayTimeOverrides = seeded
+                                }
+                            }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = usePerDayTimes,
+                            onCheckedChange = { next ->
+                                usePerDayTimes = next
+                                if (next) {
+                                    val seeded = dayTimeOverrides.toMutableMap()
+                                    selectedDays.forEach { dow ->
+                                        seeded.putIfAbsent(dow, DayTimeSlot(startTime, endTime))
+                                    }
+                                    dayTimeOverrides = seeded
+                                }
+                            }
+                        )
+                        Text("按星期分别设置时间（不同天不同时段）", fontSize = 13.sp)
+                    }
+
+                    if (usePerDayTimes) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            selectedDays.sorted().forEach { dow ->
+                                val slot = dayTimeOverrides[dow] ?: DayTimeSlot(startTime, endTime)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = TimeFormatter.weekdayChinese(dow),
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.width(38.dp)
+                                    )
+                                    TimeSlotDropdownField(
+                                        label = "开始",
+                                        hhMm = slot.startTime,
+                                        timeFormat = timeFormat,
+                                        onSelectTime = { nextStart ->
+                                            val nextEnd = if (TimeFormatter.parseMinutes(nextStart) >= TimeFormatter.parseMinutes(slot.endTime)) {
+                                                TimeFormatter.plusMinutesClamped(nextStart, 60)
+                                            } else {
+                                                slot.endTime
+                                            }
+                                            dayTimeOverrides = dayTimeOverrides + (dow to DayTimeSlot(nextStart, nextEnd))
+                                            localError = null
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TimeSlotDropdownField(
+                                        label = "结束",
+                                        hhMm = slot.endTime,
+                                        timeFormat = timeFormat,
+                                        onSelectTime = { nextEnd ->
+                                            dayTimeOverrides = dayTimeOverrides + (dow to slot.copy(endTime = nextEnd))
+                                            localError = null
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4c. 提醒与中文语音朗读（紧凑下拉 + 按需勾选）
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    SelectorBoxField(
+                        label = "提醒与朗读",
+                        value = TimeFormatter.formatAlertLabel(alertMinutesBefore, voiceReadoutEnabled),
+                        onClick = { alertMenuOpen = true },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    DropdownMenu(
+                        expanded = alertMenuOpen,
+                        onDismissRequest = { alertMenuOpen = false }
+                    ) {
+                        PresetPalette.alertLeadOptions.forEach { (mins, label) ->
+                            val selected = alertMinutesBefore == mins
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (selected) "✓ $label" else label,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    alertMenuOpen = false
+                                    alertMinutesBefore = mins
+                                    if (mins == null) voiceReadoutEnabled = false
+                                }
+                            )
+                        }
+                    }
+                }
+
+                if (alertMinutesBefore != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { voiceReadoutEnabled = !voiceReadoutEnabled },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = voiceReadoutEnabled,
+                            onCheckedChange = { voiceReadoutEnabled = it }
+                        )
+                        Text("到点自动语音朗读（播报标题与备注）", fontSize = 13.sp)
                     }
                 }
 
@@ -364,22 +512,42 @@ fun TaskEditorDialog(
         confirmButton = {
             Button(
                 onClick = {
+                    val activeOverrides = if (
+                        scheduleType == ScheduleType.WEEKLY &&
+                        selectedDays.size >= 2 &&
+                        usePerDayTimes
+                    ) {
+                        selectedDays.associateWith { dow ->
+                            dayTimeOverrides[dow] ?: DayTimeSlot(startTime.trim(), endTime.trim())
+                        }
+                    } else {
+                        emptyMap()
+                    }
+                    val fallbackSlot = activeOverrides.entries
+                        .minByOrNull { it.key }
+                        ?.value
+                    val effectiveDefaultStart = fallbackSlot?.startTime ?: startTime.trim()
+                    val effectiveDefaultEnd = fallbackSlot?.endTime ?: endTime.trim()
+
                     val draft = ScheduleTask(
                         id = initialTask?.id.orEmpty(),
                         familyId = initialTask?.familyId.orEmpty(),
                         title = title,
                         childIds = selectedChildIds.toList(),
-                        startTime = startTime.trim(),
-                        endTime = endTime.trim(),
+                        startTime = effectiveDefaultStart,
+                        endTime = effectiveDefaultEnd,
                         scheduleType = scheduleType,
                         daysOfWeek = selectedDays,
+                        dayTimeOverrides = activeOverrides,
                         singleDate = singleDate.trim(),
                         startDate = startDateBound.trim(),
                         endDate = endDateBound.trim(),
                         responsiblePerson = responsiblePerson,
                         category = category,
                         colorHex = colorHex,
-                        notes = notes
+                        notes = notes,
+                        alertMinutesBefore = alertMinutesBefore,
+                        voiceReadoutEnabled = alertMinutesBefore != null && voiceReadoutEnabled
                     )
                     val err = onSave(draft)
                     if (err != null) {
@@ -415,8 +583,15 @@ fun TaskEditorDialog(
     if (showWeekdaysPicker) {
         MultiSelectWeekdaysDialog(
             initialSelectedDays = selectedDays,
-            onConfirm = {
-                selectedDays = it
+            onConfirm = { pickedDays ->
+                selectedDays = pickedDays
+                if (usePerDayTimes) {
+                    val synced = dayTimeOverrides.toMutableMap()
+                    pickedDays.forEach { dow ->
+                        synced.putIfAbsent(dow, DayTimeSlot(startTime, endTime))
+                    }
+                    dayTimeOverrides = synced.filterKeys { it in pickedDays }
+                }
                 localError = null
                 showWeekdaysPicker = false
             },
@@ -860,6 +1035,7 @@ fun OccurrenceDetailAndExceptionDialog(
     canEdit: Boolean,
     timeFormat: TimeDisplayFormat,
     onDismiss: () -> Unit,
+    onSpeakOccurrence: () -> Unit = {},
     onSkipSingleOccurrence: (notes: String) -> String?,
     onOverrideSingleOccurrence: (start: String, end: String, responsible: String, notes: String) -> String?,
     onRestoreDefaultOccurrence: () -> String?,
@@ -935,7 +1111,7 @@ fun OccurrenceDetailAndExceptionDialog(
                             )
                             if (underlyingTask != null) {
                                 Text(
-                                    text = TimeFormatter.describeScheduleRule(underlyingTask),
+                                    text = TimeFormatter.describeScheduleRule(underlyingTask, timeFormat),
                                     fontSize = 13.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -945,6 +1121,13 @@ fun OccurrenceDetailAndExceptionDialog(
                                 fontSize = 13.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            if (occurrence.alertMinutesBefore != null) {
+                                Text(
+                                    text = "提醒：${TimeFormatter.formatAlertLabel(occurrence.alertMinutesBefore, occurrence.voiceReadoutEnabled)}",
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                             if (occurrence.responsiblePerson.isNotBlank()) {
                                 Text("负责人：${occurrence.responsiblePerson}", fontSize = 13.sp)
                             }
@@ -962,10 +1145,17 @@ fun OccurrenceDetailAndExceptionDialog(
                         }
                     }
 
-                    if (canEdit) {
+                    if (!canEdit) {
+                        OutlinedButton(
+                            onClick = onSpeakOccurrence,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("🔊 朗读日程与备注")
+                        }
+                    } else {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Button(
                                 onClick = {
@@ -974,7 +1164,14 @@ fun OccurrenceDetailAndExceptionDialog(
                                 },
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text("编辑日程")
+                                Text("编辑")
+                            }
+
+                            OutlinedButton(
+                                onClick = onSpeakOccurrence,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("🔊 朗读")
                             }
 
                             Box(modifier = Modifier.weight(1f)) {
@@ -982,7 +1179,7 @@ fun OccurrenceDetailAndExceptionDialog(
                                     onClick = { actionMenuOpen = true },
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text("更多操作 ▾")
+                                    Text("更多 ▾")
                                 }
                                 DropdownMenu(
                                     expanded = actionMenuOpen,
@@ -1097,6 +1294,53 @@ fun OccurrenceDetailAndExceptionDialog(
                 TextButton(onClick = onDismiss) {
                     Text("关闭")
                 }
+            }
+        }
+    )
+}
+
+@Composable
+fun DragTimeScopeChoiceDialog(
+    movedOccurrence: ExpandedOccurrence,
+    previousTitle: String,
+    newStartTime: String,
+    newEndTime: String,
+    timeFormat: TimeDisplayFormat,
+    onApplySingleDateOnly: () -> Unit,
+    onApplyWeeklyWeekday: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val dow = runCatching { LocalDate.parse(movedOccurrence.date).dayOfWeek.value }.getOrDefault(1)
+    val weekdayName = TimeFormatter.weekdayChinese(dow)
+    val formattedRange = TimeFormatter.formatRange(newStartTime, newEndTime, timeFormat)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("确认拖拽调整范围", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "将「${movedOccurrence.title}」排在「$previousTitle」结束后：\n新时间：$formattedRange",
+                    fontSize = 14.sp
+                )
+                Button(
+                    onClick = onApplySingleDateOnly,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("仅调整当天（${movedOccurrence.date} · ${movedOccurrence.childNickname}）")
+                }
+                OutlinedButton(
+                    onClick = onApplyWeeklyWeekday,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("修改每${weekdayName}固定时间")
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
             }
         }
     )
