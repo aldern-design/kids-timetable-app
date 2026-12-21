@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -47,7 +48,7 @@ import com.kidstimetable.app.model.CalendarViewType
 import com.kidstimetable.app.model.ExceptionType
 import com.kidstimetable.app.model.ExpandedOccurrence
 import com.kidstimetable.app.model.ScheduleTask
-import com.kidstimetable.app.ui.components.ChildFilterAndViewBar
+import com.kidstimetable.app.ui.components.CompactDateBar
 import com.kidstimetable.app.ui.components.EnterKidsModeDialog
 import com.kidstimetable.app.ui.components.OccurrenceDetailAndExceptionDialog
 import com.kidstimetable.app.ui.components.TaskEditorDialog
@@ -111,11 +112,12 @@ fun KidsTimetableRoot(controller: TimetableController) {
 
     val navBadge: (TopDestination) -> String = { dest ->
         when (dest) {
-            TopDestination.TIMETABLE -> "日历"
-            TopDestination.FAMILY -> "家庭"
-            TopDestination.CLOUD_SYNC -> "同步"
+            TopDestination.TIMETABLE -> "历"
+            TopDestination.FAMILY -> "家"
+            TopDestination.CLOUD_SYNC -> "云"
         }
     }
+    val canShowAddFab = state.currentTab == TopDestination.TIMETABLE && state.permissions.canEditSchedule
 
     Surface(
         modifier = Modifier
@@ -162,10 +164,50 @@ fun KidsTimetableRoot(controller: TimetableController) {
                         onRequestEnterKidsMode = { showEnterKidsDialog = true },
                         onRequestUnlockParentMode = { showUnlockPinDialog = true }
                     )
+
+                    if (canShowAddFab) {
+                        FloatingActionButton(
+                            onClick = {
+                                editingTask = null
+                                defaultEditorDate = state.selectedDate
+                                showTaskEditor = true
+                            },
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(20.dp)
+                        ) {
+                            Text(
+                                text = "+ 日程",
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 16.dp)
+                            )
+                        }
+                    }
                 }
             }
         } else {
             Scaffold(
+                floatingActionButton = {
+                    if (canShowAddFab) {
+                        FloatingActionButton(
+                            onClick = {
+                                editingTask = null
+                                defaultEditorDate = state.selectedDate
+                                showTaskEditor = true
+                            },
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ) {
+                            Text(
+                                text = "+ 日程",
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 14.dp)
+                            )
+                        }
+                    }
+                },
                 bottomBar = {
                     NavigationBar {
                         availableDestinations.forEach { dest ->
@@ -311,10 +353,14 @@ private fun MainScreenBody(
     Column(modifier = Modifier.fillMaxSize()) {
         TimetableTopBar(
             state = state,
+            isWideScreen = isWideScreen,
+            onSelectChild = { controller.selectChildFilter(it) },
+            onSelectViewType = { controller.setCalendarViewType(it) },
             onToggleTimeFormat = { controller.toggleTimeDisplayFormat() },
+            onToggleShowAll24Hours = { controller.toggleShowAll24Hours() },
+            onTogglePhoneWeekLayout = { controller.togglePhoneWeekLayout() },
             onRequestEnterKidsMode = onRequestEnterKidsMode,
-            onRequestUnlockParentMode = onRequestUnlockParentMode,
-            onRequestAddTask = { onOpenNewTask(state.selectedDate) }
+            onRequestUnlockParentMode = onRequestUnlockParentMode
         )
 
         if (state.errorBanner != null || state.statusBanner != null) {
@@ -327,7 +373,7 @@ private fun MainScreenBody(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -338,7 +384,7 @@ private fun MainScreenBody(
                         modifier = Modifier.weight(1f)
                     )
                     TextButton(onClick = { controller.dismissBanners() }) {
-                        Text("知道了", fontSize = 12.sp)
+                        Text("关闭", fontSize = 12.sp)
                     }
                 }
             }
@@ -346,14 +392,9 @@ private fun MainScreenBody(
 
         when (state.currentTab) {
             TopDestination.TIMETABLE -> {
-                ChildFilterAndViewBar(
-                    children = state.activeSnapshot.children,
-                    selectedChildId = state.permissions.effectiveChildFilterId,
-                    isReadOnly = state.permissions.isReadOnly,
-                    calendarViewType = state.calendarViewType,
+                CompactDateBar(
                     dateTitle = formatPeriodTitle(state.calendarViewType, state.selectedDate),
-                    onSelectChild = { controller.selectChildFilter(it) },
-                    onSelectViewType = { controller.setCalendarViewType(it) },
+                    isToday = state.selectedDate == LocalDate.now(),
                     onPrevPeriod = { controller.stepDate(-1) },
                     onToday = { controller.jumpToToday() },
                     onNextPeriod = { controller.stepDate(1) }
@@ -366,10 +407,9 @@ private fun MainScreenBody(
                             selectedDate = state.selectedDate,
                             childFilterId = state.permissions.effectiveChildFilterId,
                             timeFormat = state.persisted.timeDisplayFormat,
-                            showAll24Hours = state.showAll24HoursInDayView,
+                            showAll24Hours = state.showAll24Hours,
                             canEdit = state.permissions.canEditSchedule,
                             isWideScreen = isWideScreen,
-                            onToggleShowAll24Hours = { controller.toggleDay24HourSlots() },
                             onClickOccurrence = onSelectOccurrence,
                             onRequestAddAtDate = onOpenNewTask
                         )
@@ -378,13 +418,15 @@ private fun MainScreenBody(
                             selectedDate = state.selectedDate,
                             childFilterId = state.permissions.effectiveChildFilterId,
                             timeFormat = state.persisted.timeDisplayFormat,
+                            showAll24Hours = state.showAll24Hours,
+                            canEdit = state.permissions.canEditSchedule,
                             isWideScreen = isWideScreen,
                             useGridOnPhone = state.useGridInPhoneWeekView,
-                            onTogglePhoneLayout = { controller.togglePhoneWeekLayout() },
                             onSelectDate = { date ->
                                 controller.selectDate(date)
                             },
-                            onClickOccurrence = onSelectOccurrence
+                            onClickOccurrence = onSelectOccurrence,
+                            onRequestAddAtDate = onOpenNewTask
                         )
                         CalendarViewType.MONTH -> MonthTimetableView(
                             snapshot = state.activeSnapshot,

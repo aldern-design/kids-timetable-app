@@ -376,4 +376,47 @@ class KidsTimetableTest {
         assertEquals(sample.exceptions, reloaded.cloudCachedSnapshot?.exceptions)
         assertEquals("云端已同步 12:00:00", reloaded.cloudCachedSnapshot?.lastSyncedLabel)
     }
+
+    @Test
+    fun progressiveDisclosureHelpers_andCompactUiDefaults() {
+        val slots = TimeFormatter.timeSlotOptions(15)
+        assertEquals("00:00", slots.first())
+        assertTrue(slots.contains("16:30"))
+        assertTrue(slots.contains("23:45"))
+        assertEquals("23:59", slots.last())
+
+        assertEquals("17:00", TimeFormatter.plusMinutesClamped("16:00", 60))
+        assertEquals("23:59", TimeFormatter.plusMinutesClamped("23:30", 60))
+
+        val children = listOf(
+            ChildProfile("c1", "f1", "乐乐", "#2563EB", "KD-1", 0),
+            ChildProfile("c2", "f1", "朵朵", "#DB2777", "KD-2", 1),
+            ChildProfile("c3", "f1", "果果", "#059669", "KD-3", 2)
+        )
+        assertEquals("请选择孩子", TimeFormatter.summarizeChildrenSelection(children, emptySet()))
+        assertEquals("乐乐", TimeFormatter.summarizeChildrenSelection(children, setOf("c1")))
+        assertEquals("乐乐、朵朵", TimeFormatter.summarizeChildrenSelection(children, setOf("c1", "c2")))
+        assertEquals("全部孩子（3人）", TimeFormatter.summarizeChildrenSelection(children, setOf("c1", "c2", "c3")))
+        assertEquals("乐乐、朵朵 等3人", TimeFormatter.summarizeChildrenSelection(children + ChildProfile("c4", "f1", "小宝", "#D97706", "KD-4", 3), setOf("c1", "c2", "c3")))
+
+        assertEquals("每天", TimeFormatter.summarizeWeekdaysSelection(setOf(1, 2, 3, 4, 5, 6, 7)))
+        assertEquals("工作日（周一至周五）", TimeFormatter.summarizeWeekdaysSelection(setOf(1, 2, 3, 4, 5)))
+        assertEquals("周末（周六、周日）", TimeFormatter.summarizeWeekdaysSelection(setOf(6, 7)))
+        assertEquals("周一、周三、周五", TimeFormatter.summarizeWeekdaysSelection(setOf(5, 1, 3)))
+
+        val storeFile = File(tempFolder.newFolder(), "ui_defaults.json")
+        val controller = TimetableController(JsonStateStore(storeFile), initialDate = LocalDate.of(2026, 12, 21))
+        try {
+            assertFalse(controller.uiState.value.showAll24Hours)
+            assertFalse(controller.uiState.value.useGridInPhoneWeekView)
+
+            controller.toggleShowAll24Hours()
+            assertTrue(controller.uiState.value.showAll24Hours)
+
+            controller.togglePhoneWeekLayout()
+            assertTrue(controller.uiState.value.useGridInPhoneWeekView)
+        } finally {
+            controller.close()
+        }
+    }
 }

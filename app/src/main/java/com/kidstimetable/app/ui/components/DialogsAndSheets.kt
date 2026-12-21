@@ -5,12 +5,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,8 +19,12 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -30,6 +32,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,16 +49,22 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kidstimetable.app.domain.TimeFormatter
 import com.kidstimetable.app.model.ChildProfile
-import com.kidstimetable.app.model.ExceptionType
 import com.kidstimetable.app.model.ExpandedOccurrence
 import com.kidstimetable.app.model.PresetPalette
 import com.kidstimetable.app.model.ScheduleTask
 import com.kidstimetable.app.model.ScheduleType
 import com.kidstimetable.app.model.TimeDisplayFormat
 import com.kidstimetable.app.ui.theme.parseHexColor
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneOffset
 
-@OptIn(ExperimentalLayoutApi::class)
+private enum class DatePickerTarget {
+    SINGLE_DATE,
+    START_BOUND,
+    END_BOUND
+}
+
 @Composable
 fun TaskEditorDialog(
     initialTask: ScheduleTask?,
@@ -90,11 +99,28 @@ fun TaskEditorDialog(
     var notes by remember { mutableStateOf(initialTask?.notes.orEmpty()) }
     var localError by remember { mutableStateOf<String?>(null) }
 
+    val hasInitialOptional = remember(initialTask) {
+        initialTask != null && (
+            initialTask.category != "学习" ||
+                initialTask.responsiblePerson.isNotBlank() ||
+                initialTask.notes.isNotBlank() ||
+                !initialTask.startDate.isNullOrBlank() ||
+                !initialTask.endDate.isNullOrBlank()
+            )
+    }
+    var showOptionalFields by remember { mutableStateOf(hasInitialOptional) }
+
+    var showChildrenPicker by remember { mutableStateOf(false) }
+    var showWeekdaysPicker by remember { mutableStateOf(false) }
+    var repeatTypeMenuOpen by remember { mutableStateOf(false) }
+    var categoryMenuOpen by remember { mutableStateOf(false) }
+    var activeDateTarget by remember { mutableStateOf<DatePickerTarget?>(null) }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                text = if (initialTask == null) "新增儿童日程" else "编辑日程系列",
+                text = if (initialTask == null) "新增日程" else "编辑日程",
                 fontWeight = FontWeight.Bold
             )
         },
@@ -119,209 +145,220 @@ fun TaskEditorDialog(
                     }
                 }
 
+                // 1. 日程名称
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it; localError = null },
-                    label = { Text("日程名称（如：游泳课、钢琴练习、午休）") },
+                    label = { Text("日程名称") },
+                    placeholder = { Text("如：游泳课、钢琴练习") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Text("分配给孩子（支持同时勾选多个孩子）", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    FilterChip(
-                        selected = selectedChildIds.size == children.size && children.isNotEmpty(),
-                        onClick = {
-                            selectedChildIds = if (selectedChildIds.size == children.size) {
-                                emptySet()
-                            } else {
-                                children.map { it.id }.toSet()
-                            }
-                        },
-                        label = { Text("全选所有孩子") }
-                    )
-                    children.forEach { child ->
-                        val checked = child.id in selectedChildIds
-                        val cColor = parseHexColor(child.colorHex)
-                        FilterChip(
-                            selected = checked,
-                            onClick = {
-                                selectedChildIds = if (checked) {
-                                    selectedChildIds - child.id
-                                } else {
-                                    selectedChildIds + child.id
-                                }
-                            },
-                            leadingIcon = {
-                                Box(
-                                    modifier = Modifier
-                                        .size(10.dp)
-                                        .clip(CircleShape)
-                                        .background(cColor)
-                                )
-                            },
-                            label = { Text(child.nickname) }
-                        )
-                    }
-                }
+                // 2. 分配孩子（多选下拉框）
+                SelectorBoxField(
+                    label = "分配孩子",
+                    value = TimeFormatter.summarizeChildrenSelection(children, selectedChildIds),
+                    onClick = { showChildrenPicker = true },
+                    modifier = Modifier.fillMaxWidth()
+                )
 
-                Text("时间段（24 小时格式 HH:mm，范围 00:00 - 23:59）", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                // 3. 时间段（开始 / 结束 下拉选择）
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    OutlinedTextField(
-                        value = startTime,
-                        onValueChange = { startTime = it; localError = null },
-                        label = { Text("开始时间 (HH:mm)") },
-                        singleLine = true,
+                    TimeSlotDropdownField(
+                        label = "开始时间",
+                        hhMm = startTime,
+                        timeFormat = timeFormat,
+                        onSelectTime = { nextStart ->
+                            startTime = nextStart
+                            localError = null
+                            if (TimeFormatter.parseMinutes(nextStart) >= TimeFormatter.parseMinutes(endTime)) {
+                                endTime = TimeFormatter.plusMinutesClamped(nextStart, 60)
+                            }
+                        },
                         modifier = Modifier.weight(1f)
                     )
-                    OutlinedTextField(
-                        value = endTime,
-                        onValueChange = { endTime = it; localError = null },
-                        label = { Text("结束时间 (HH:mm)") },
-                        singleLine = true,
+                    TimeSlotDropdownField(
+                        label = "结束时间",
+                        hhMm = endTime,
+                        timeFormat = timeFormat,
+                        onSelectTime = { nextEnd ->
+                            endTime = nextEnd
+                            localError = null
+                        },
                         modifier = Modifier.weight(1f)
                     )
                 }
-                if (TimeFormatter.isValidTime24(startTime) && TimeFormatter.isValidTime24(endTime)) {
-                    Text(
-                        text = "当前显示预览：${TimeFormatter.formatRange(startTime, endTime, timeFormat)}",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
 
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(
-                        "07:30" to "08:15",
-                        "09:00" to "10:30",
-                        "14:00" to "15:30",
-                        "16:30" to "17:30",
-                        "19:00" to "20:00",
-                        "20:30" to "21:15"
-                    ).forEach { (st, et) ->
-                        FilterChip(
-                            selected = startTime == st && endTime == et,
-                            onClick = { startTime = st; endTime = et },
-                            label = { Text("$st-$et", fontSize = 11.sp) }
+                // 4. 重复方式下拉 + 多选星期 / 单次日期
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(modifier = Modifier.weight(0.42f)) {
+                        SelectorBoxField(
+                            label = "重复方式",
+                            value = scheduleType.label,
+                            onClick = { repeatTypeMenuOpen = true },
+                            modifier = Modifier.fillMaxWidth()
                         )
-                    }
-                }
-
-                HorizontalDivider()
-
-                Text("日期与多日重复方式", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ScheduleType.entries.forEach { st ->
-                        FilterChip(
-                            selected = scheduleType == st,
-                            onClick = { scheduleType = st },
-                            label = { Text(st.label) }
-                        )
-                    }
-                }
-
-                if (scheduleType == ScheduleType.WEEKLY) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        FilterChip(
-                            selected = selectedDays == setOf(1, 2, 3, 4, 5),
-                            onClick = { selectedDays = setOf(1, 2, 3, 4, 5) },
-                            label = { Text("工作日", fontSize = 12.sp) }
-                        )
-                        FilterChip(
-                            selected = selectedDays == setOf(6, 7),
-                            onClick = { selectedDays = setOf(6, 7) },
-                            label = { Text("周末", fontSize = 12.sp) }
-                        )
-                        FilterChip(
-                            selected = selectedDays == setOf(1, 2, 3, 4, 5, 6, 7),
-                            onClick = { selectedDays = setOf(1, 2, 3, 4, 5, 6, 7) },
-                            label = { Text("每天", fontSize = 12.sp) }
-                        )
-                    }
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        (1..7).forEach { dow ->
-                            val active = dow in selectedDays
-                            FilterChip(
-                                selected = active,
-                                onClick = {
-                                    selectedDays = if (active) selectedDays - dow else selectedDays + dow
-                                },
-                                label = { Text(TimeFormatter.weekdayChinese(dow)) }
-                            )
+                        DropdownMenu(
+                            expanded = repeatTypeMenuOpen,
+                            onDismissRequest = { repeatTypeMenuOpen = false }
+                        ) {
+                            ScheduleType.entries.forEach { st ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (scheduleType == st) "✓ ${st.label}" else st.label,
+                                            fontWeight = if (scheduleType == st) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        repeatTypeMenuOpen = false
+                                        scheduleType = st
+                                    }
+                                )
+                            }
                         }
                     }
+
+                    if (scheduleType == ScheduleType.WEEKLY) {
+                        SelectorBoxField(
+                            label = "重复星期",
+                            value = TimeFormatter.summarizeWeekdaysSelection(selectedDays),
+                            onClick = { showWeekdaysPicker = true },
+                            modifier = Modifier.weight(0.58f)
+                        )
+                    } else {
+                        SelectorBoxField(
+                            label = "指定日期",
+                            value = singleDate.ifBlank { defaultDate.toString() },
+                            onClick = { activeDateTarget = DatePickerTarget.SINGLE_DATE },
+                            modifier = Modifier.weight(0.58f)
+                        )
+                    }
+                }
+
+                // 5. 更多选填项（分类、负责人、备注、生效起止日期）
+                val optionalSummary = buildList {
+                    if (category != "学习") add(category)
+                    if (responsiblePerson.isNotBlank()) add(responsiblePerson)
+                    if (notes.isNotBlank()) add("有备注")
+                }.joinToString(" · ")
+
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showOptionalFields = !showOptionalFields },
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "更多选填项",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = if (showOptionalFields) {
+                                "收起 ▴"
+                            } else if (optionalSummary.isNotBlank()) {
+                                "$optionalSummary ▾"
+                            } else {
+                                "分类、接送、备注 ▾"
+                            },
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                if (showOptionalFields) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        OutlinedTextField(
-                            value = startDateBound,
-                            onValueChange = { startDateBound = it },
-                            label = { Text("起始日期(选填 YYYY-MM-DD)") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = endDateBound,
-                            onValueChange = { endDateBound = it },
-                            label = { Text("结束日期(选填 YYYY-MM-DD)") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
+                        Box(modifier = Modifier.weight(0.45f)) {
+                            SelectorBoxField(
+                                label = "分类",
+                                value = category,
+                                leadingDotColor = parseHexColor(colorHex),
+                                onClick = { categoryMenuOpen = true },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            DropdownMenu(
+                                expanded = categoryMenuOpen,
+                                onDismissRequest = { categoryMenuOpen = false }
+                            ) {
+                                PresetPalette.categories.forEach { (cat, hex) ->
+                                    DropdownMenuItem(
+                                        leadingIcon = {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(10.dp)
+                                                    .clip(CircleShape)
+                                                    .background(parseHexColor(hex))
+                                            )
+                                        },
+                                        text = {
+                                            Text(if (category == cat) "✓ $cat" else cat)
+                                        },
+                                        onClick = {
+                                            categoryMenuOpen = false
+                                            category = cat
+                                            colorHex = hex
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        ResponsiblePersonDropdownField(
+                            value = responsiblePerson,
+                            onValueChange = { responsiblePerson = it },
+                            modifier = Modifier.weight(0.55f)
                         )
                     }
-                } else {
+
+                    if (scheduleType == ScheduleType.WEEKLY) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SelectorBoxField(
+                                label = "起始日期",
+                                value = startDateBound.ifBlank { "不限" },
+                                onClick = { activeDateTarget = DatePickerTarget.START_BOUND },
+                                modifier = Modifier.weight(1f)
+                            )
+                            SelectorBoxField(
+                                label = "结束日期",
+                                value = endDateBound.ifBlank { "不限" },
+                                onClick = { activeDateTarget = DatePickerTarget.END_BOUND },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
                     OutlinedTextField(
-                        value = singleDate,
-                        onValueChange = { singleDate = it },
-                        label = { Text("指定日期 (YYYY-MM-DD)") },
-                        singleLine = true,
+                        value = notes,
+                        onValueChange = { notes = it },
+                        label = { Text("备注") },
+                        placeholder = { Text("如：携带泳镜、水杯") },
+                        maxLines = 3,
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
-
-                Text("分类与颜色", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    PresetPalette.categories.forEach { (cat, defaultHex) ->
-                        FilterChip(
-                            selected = category == cat,
-                            onClick = {
-                                category = cat
-                                colorHex = defaultHex
-                            },
-                            label = { Text(cat) }
-                        )
-                    }
-                }
-
-                OutlinedTextField(
-                    value = responsiblePerson,
-                    onValueChange = { responsiblePerson = it },
-                    label = { Text("负责人/接送人（选填，如：爸爸接送 / 妈妈陪练）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                OutlinedTextField(
-                    value = notes,
-                    onValueChange = { notes = it },
-                    label = { Text("备注说明（选填，如携带物品、地点）") },
-                    modifier = Modifier.fillMaxWidth()
-                )
             }
         },
         confirmButton = {
@@ -352,7 +389,7 @@ fun TaskEditorDialog(
                     }
                 }
             ) {
-                Text("保存日程")
+                Text("保存")
             }
         },
         dismissButton = {
@@ -361,6 +398,459 @@ fun TaskEditorDialog(
             }
         }
     )
+
+    if (showChildrenPicker) {
+        MultiSelectChildrenDialog(
+            children = children,
+            initialSelectedIds = selectedChildIds,
+            onConfirm = {
+                selectedChildIds = it
+                localError = null
+                showChildrenPicker = false
+            },
+            onDismiss = { showChildrenPicker = false }
+        )
+    }
+
+    if (showWeekdaysPicker) {
+        MultiSelectWeekdaysDialog(
+            initialSelectedDays = selectedDays,
+            onConfirm = {
+                selectedDays = it
+                localError = null
+                showWeekdaysPicker = false
+            },
+            onDismiss = { showWeekdaysPicker = false }
+        )
+    }
+
+    when (activeDateTarget) {
+        DatePickerTarget.SINGLE_DATE -> {
+            SimpleIsoDatePickerDialog(
+                title = "选择日期",
+                initialIsoDate = singleDate.ifBlank { defaultDate.toString() },
+                allowClear = false,
+                onConfirm = { picked ->
+                    if (picked.isNotBlank()) singleDate = picked
+                    activeDateTarget = null
+                },
+                onDismiss = { activeDateTarget = null }
+            )
+        }
+        DatePickerTarget.START_BOUND -> {
+            SimpleIsoDatePickerDialog(
+                title = "选择生效起始日期",
+                initialIsoDate = startDateBound.ifBlank { defaultDate.toString() },
+                allowClear = true,
+                onConfirm = { picked ->
+                    startDateBound = picked
+                    activeDateTarget = null
+                },
+                onDismiss = { activeDateTarget = null }
+            )
+        }
+        DatePickerTarget.END_BOUND -> {
+            SimpleIsoDatePickerDialog(
+                title = "选择生效结束日期",
+                initialIsoDate = endDateBound.ifBlank { defaultDate.toString() },
+                allowClear = true,
+                onConfirm = { picked ->
+                    endDateBound = picked
+                    activeDateTarget = null
+                },
+                onDismiss = { activeDateTarget = null }
+            )
+        }
+        null -> Unit
+    }
+}
+
+@Composable
+private fun MultiSelectChildrenDialog(
+    children: List<ChildProfile>,
+    initialSelectedIds: Set<String>,
+    onConfirm: (Set<String>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var current by remember { mutableStateOf(initialSelectedIds) }
+    val allSelected = children.isNotEmpty() && current.size == children.size
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("选择分配孩子", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                if (children.size > 1) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                current = if (allSelected) emptySet() else children.map { it.id }.toSet()
+                            }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = allSelected,
+                            onCheckedChange = { checked ->
+                                current = if (checked) children.map { it.id }.toSet() else emptySet()
+                            }
+                        )
+                        Text("全选所有孩子", fontWeight = FontWeight.SemiBold)
+                    }
+                    HorizontalDivider()
+                }
+
+                children.forEach { child ->
+                    val checked = child.id in current
+                    val cColor = parseHexColor(child.colorHex)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                current = if (checked) current - child.id else current + child.id
+                            }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = checked,
+                            onCheckedChange = { next ->
+                                current = if (next) current + child.id else current - child.id
+                            }
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(cColor)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(child.nickname, fontSize = 15.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onConfirm(current) }) {
+                Text("确定")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        }
+    )
+}
+
+@Composable
+private fun MultiSelectWeekdaysDialog(
+    initialSelectedDays: Set<Int>,
+    onConfirm: (Set<Int>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var current by remember { mutableStateOf(initialSelectedDays) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("选择重复星期", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { current = setOf(1, 2, 3, 4, 5) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("工作日", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { current = setOf(6, 7) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("周末", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { current = setOf(1, 2, 3, 4, 5, 6, 7) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("每天", fontSize = 12.sp)
+                    }
+                }
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                (1..7).forEach { dow ->
+                    val checked = dow in current
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                current = if (checked) current - dow else current + dow
+                            }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = checked,
+                            onCheckedChange = { next ->
+                                current = if (next) current + dow else current - dow
+                            }
+                        )
+                        Text(TimeFormatter.weekdayChinese(dow), fontSize = 15.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onConfirm(current) }) {
+                Text("确定")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        }
+    )
+}
+
+@Composable
+fun TimeSlotDropdownField(
+    label: String,
+    hhMm: String,
+    timeFormat: TimeDisplayFormat,
+    onSelectTime: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    var showCustomDialog by remember { mutableStateOf(false) }
+    val slots = remember { TimeFormatter.timeSlotOptions(15) }
+
+    Box(modifier = modifier) {
+        SelectorBoxField(
+            label = label,
+            value = TimeFormatter.formatTime(hhMm, timeFormat),
+            onClick = { menuOpen = true },
+            modifier = Modifier.fillMaxWidth()
+        )
+        DropdownMenu(
+            expanded = menuOpen,
+            onDismissRequest = { menuOpen = false },
+            modifier = Modifier.heightIn(max = 280.dp)
+        ) {
+            DropdownMenuItem(
+                text = { Text("自定义时间 (HH:mm)...", color = MaterialTheme.colorScheme.primary) },
+                onClick = {
+                    menuOpen = false
+                    showCustomDialog = true
+                }
+            )
+            HorizontalDivider()
+            slots.forEach { slot ->
+                val selected = slot == hhMm
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = if (selected) "✓ ${TimeFormatter.formatTime(slot, timeFormat)}"
+                            else TimeFormatter.formatTime(slot, timeFormat),
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                        )
+                    },
+                    onClick = {
+                        menuOpen = false
+                        onSelectTime(slot)
+                    }
+                )
+            }
+        }
+    }
+
+    if (showCustomDialog) {
+        var customInput by remember { mutableStateOf(hhMm) }
+        var err by remember { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { showCustomDialog = false },
+            title = { Text(label, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (err != null) {
+                        Text(err!!, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                    }
+                    OutlinedTextField(
+                        value = customInput,
+                        onValueChange = { customInput = it; err = null },
+                        label = { Text("24小时格式（如 16:05）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val trimmed = customInput.trim()
+                        if (!TimeFormatter.isValidTime24(trimmed)) {
+                            err = "请输入有效 24 小时时间，如 08:30"
+                        } else {
+                            onSelectTime(trimmed)
+                            showCustomDialog = false
+                        }
+                    }
+                ) {
+                    Text("确定")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCustomDialog = false }) { Text("取消") }
+            }
+        )
+    }
+}
+
+@Composable
+fun ResponsiblePersonDropdownField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    label: String = "负责人"
+) {
+    val presets = listOf("", "爸爸", "妈妈", "长辈")
+    var menuOpen by remember { mutableStateOf(false) }
+    var customMode by remember {
+        mutableStateOf(value.isNotBlank() && value !in presets)
+    }
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Box {
+            SelectorBoxField(
+                label = label,
+                value = when {
+                    value.isBlank() -> "不指定"
+                    else -> value
+                },
+                onClick = { menuOpen = true },
+                modifier = Modifier.fillMaxWidth()
+            )
+            DropdownMenu(
+                expanded = menuOpen,
+                onDismissRequest = { menuOpen = false }
+            ) {
+                listOf(
+                    "" to "不指定",
+                    "爸爸" to "爸爸",
+                    "妈妈" to "妈妈",
+                    "长辈" to "长辈"
+                ).forEach { (raw, text) ->
+                    DropdownMenuItem(
+                        text = { Text(if (value == raw && !customMode) "✓ $text" else text) },
+                        onClick = {
+                            menuOpen = false
+                            customMode = false
+                            onValueChange(raw)
+                        }
+                    )
+                }
+                HorizontalDivider()
+                DropdownMenuItem(
+                    text = { Text("自定义...") },
+                    onClick = {
+                        menuOpen = false
+                        customMode = true
+                    }
+                )
+            }
+        }
+
+        if (customMode) {
+            OutlinedTextField(
+                value = value,
+                onValueChange = onValueChange,
+                label = { Text("自定义负责人") },
+                placeholder = { Text("如：外婆接送") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SimpleIsoDatePickerDialog(
+    title: String,
+    initialIsoDate: String,
+    allowClear: Boolean,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val initialMillis = remember(initialIsoDate) {
+        runCatching {
+            LocalDate.parse(initialIsoDate.trim())
+                .atStartOfDay(ZoneOffset.UTC)
+                .toInstant()
+                .toEpochMilli()
+        }.getOrNull()
+    }
+    val pickerState = rememberDatePickerState(initialSelectedDateMillis = initialMillis)
+
+    DatePickerDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            Button(
+                onClick = {
+                    val millis = pickerState.selectedDateMillis
+                    if (millis != null) {
+                        val iso = Instant.ofEpochMilli(millis)
+                            .atZone(ZoneOffset.UTC)
+                            .toLocalDate()
+                            .toString()
+                        onConfirm(iso)
+                    } else {
+                        onDismiss()
+                    }
+                }
+            ) {
+                Text("确定")
+            }
+        },
+        dismissButton = {
+            Row {
+                if (allowClear) {
+                    TextButton(onClick = { onConfirm("") }) {
+                        Text("清除")
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("取消")
+                }
+            }
+        }
+    ) {
+        Column {
+            Text(
+                text = title,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(start = 24.dp, top = 16.dp)
+            )
+            DatePicker(state = pickerState, showModeToggle = false)
+        }
+    }
 }
 
 @Composable
@@ -377,22 +867,36 @@ fun OccurrenceDetailAndExceptionDialog(
     onRequestDeleteWholeSeries: () -> Unit
 ) {
     var editingSingleOverride by remember { mutableStateOf(false) }
+    var actionMenuOpen by remember { mutableStateOf(false) }
     var overrideStart by remember { mutableStateOf(occurrence.startTime) }
     var overrideEnd by remember { mutableStateOf(occurrence.endTime) }
     var overrideResponsible by remember { mutableStateOf(occurrence.responsiblePerson) }
     var overrideNotes by remember { mutableStateOf(occurrence.notes) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
+    val childColor = parseHexColor(occurrence.childColorHex)
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(occurrence.title, fontWeight = FontWeight.Bold)
-                Text(
-                    text = "${occurrence.childNickname} · ${occurrence.date}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(childColor)
+                    )
+                    Text(
+                        text = "${occurrence.childNickname} · ${occurrence.date}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         },
         text = {
@@ -413,95 +917,52 @@ fun OccurrenceDetailAndExceptionDialog(
                     }
                 }
 
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                if (!editingSingleOverride) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(10.dp)
                     ) {
-                        Text(
-                            text = "时间：${TimeFormatter.formatRange(occurrence.startTime, occurrence.endTime, timeFormat)}",
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text("类别：${occurrence.category}", fontSize = 13.sp)
-                        if (underlyingTask != null) {
-                            Text("重复规则：${TimeFormatter.describeScheduleRule(underlyingTask)}", fontSize = 13.sp)
-                        }
-                        if (occurrence.responsiblePerson.isNotBlank()) {
-                            Text("负责人：${occurrence.responsiblePerson}", fontSize = 13.sp)
-                        }
-                        if (occurrence.notes.isNotBlank()) {
-                            Text("备注：${occurrence.notes}", fontSize = 13.sp)
-                        }
-                        if (occurrence.isOverridden) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             Text(
-                                text = "状态：已设置当日单次调整（原定 ${TimeFormatter.formatRange(occurrence.baseStartTime, occurrence.baseEndTime, timeFormat)}）",
-                                fontSize = 12.sp,
-                                color = Color(0xFFB45309),
-                                fontWeight = FontWeight.SemiBold
+                                text = TimeFormatter.formatRange(occurrence.startTime, occurrence.endTime, timeFormat),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
                             )
+                            if (underlyingTask != null) {
+                                Text(
+                                    text = TimeFormatter.describeScheduleRule(underlyingTask),
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Text(
+                                text = "分类：${occurrence.category}",
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (occurrence.responsiblePerson.isNotBlank()) {
+                                Text("负责人：${occurrence.responsiblePerson}", fontSize = 13.sp)
+                            }
+                            if (occurrence.notes.isNotBlank()) {
+                                Text("备注：${occurrence.notes}", fontSize = 13.sp)
+                            }
+                            if (occurrence.isOverridden) {
+                                Text(
+                                    text = "单次已调（原定 ${TimeFormatter.formatRange(occurrence.baseStartTime, occurrence.baseEndTime, timeFormat)}）",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFFB45309),
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
-                }
 
-                if (canEdit) {
-                    HorizontalDivider()
-                    Text(
-                        text = "仅调整「${occurrence.childNickname}」在 ${occurrence.date} 当天这一次",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Text(
-                        text = "不会影响兄弟姐妹当天的安排，也不会改变后续每周重复计划。",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    if (!editingSingleOverride) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = { editingSingleOverride = true },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("单次改时间/接送")
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    val err = onSkipSingleOccurrence("单次请假跳过")
-                                    if (err != null) errorMsg = err else onDismiss()
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("仅跳过本次")
-                            }
-                        }
-
-                        if (occurrence.appliedException != null) {
-                            OutlinedButton(
-                                onClick = {
-                                    val err = onRestoreDefaultOccurrence()
-                                    if (err != null) errorMsg = err else onDismiss()
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("恢复本次默认安排")
-                            }
-                        }
-
-                        HorizontalDivider()
-                        Text(
-                            text = "整个日程系列操作（影响所有关联孩子与重复日期）",
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 13.sp
-                        )
+                    if (canEdit) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -513,74 +974,129 @@ fun OccurrenceDetailAndExceptionDialog(
                                 },
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text("编辑整个任务")
+                                Text("编辑日程")
                             }
-                            Button(
-                                onClick = {
-                                    onDismiss()
-                                    onRequestDeleteWholeSeries()
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("删除整个任务")
-                            }
-                        }
-                    } else {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = overrideStart,
-                                onValueChange = { overrideStart = it; errorMsg = null },
-                                label = { Text("本次开始 (HH:mm)") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                            OutlinedTextField(
-                                value = overrideEnd,
-                                onValueChange = { overrideEnd = it; errorMsg = null },
-                                label = { Text("本次结束 (HH:mm)") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        OutlinedTextField(
-                            value = overrideResponsible,
-                            onValueChange = { overrideResponsible = it },
-                            label = { Text("本次负责人/接送人") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = overrideNotes,
-                            onValueChange = { overrideNotes = it },
-                            label = { Text("本次调课备注") },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = {
-                                    val err = onOverrideSingleOccurrence(
-                                        overrideStart,
-                                        overrideEnd,
-                                        overrideResponsible,
-                                        overrideNotes
-                                    )
-                                    if (err != null) errorMsg = err else onDismiss()
+
+                            Box(modifier = Modifier.weight(1f)) {
+                                OutlinedButton(
+                                    onClick = { actionMenuOpen = true },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("更多操作 ▾")
                                 }
-                            ) {
-                                Text("保存单次调整")
+                                DropdownMenu(
+                                    expanded = actionMenuOpen,
+                                    onDismissRequest = { actionMenuOpen = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("仅跳过本次") },
+                                        onClick = {
+                                            actionMenuOpen = false
+                                            val err = onSkipSingleOccurrence("单次请假跳过")
+                                            if (err != null) errorMsg = err else onDismiss()
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("仅修改本次时间/接送") },
+                                        onClick = {
+                                            actionMenuOpen = false
+                                            editingSingleOverride = true
+                                        }
+                                    )
+                                    if (occurrence.appliedException != null) {
+                                        DropdownMenuItem(
+                                            text = { Text("恢复默认安排") },
+                                            onClick = {
+                                                actionMenuOpen = false
+                                                val err = onRestoreDefaultOccurrence()
+                                                if (err != null) errorMsg = err else onDismiss()
+                                            }
+                                        )
+                                    }
+                                    HorizontalDivider()
+                                    DropdownMenuItem(
+                                        text = { Text("删除整个任务", color = MaterialTheme.colorScheme.error) },
+                                        onClick = {
+                                            actionMenuOpen = false
+                                            onDismiss()
+                                            onRequestDeleteWholeSeries()
+                                        }
+                                    )
+                                }
                             }
-                            TextButton(onClick = { editingSingleOverride = false }) {
-                                Text("返回")
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "仅修改本次（不影响其他孩子与后续重复）",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TimeSlotDropdownField(
+                            label = "本次开始",
+                            hhMm = overrideStart,
+                            timeFormat = timeFormat,
+                            onSelectTime = { nextStart ->
+                                overrideStart = nextStart
+                                errorMsg = null
+                                if (TimeFormatter.parseMinutes(nextStart) >= TimeFormatter.parseMinutes(overrideEnd)) {
+                                    overrideEnd = TimeFormatter.plusMinutesClamped(nextStart, 60)
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        TimeSlotDropdownField(
+                            label = "本次结束",
+                            hhMm = overrideEnd,
+                            timeFormat = timeFormat,
+                            onSelectTime = { nextEnd ->
+                                overrideEnd = nextEnd
+                                errorMsg = null
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    ResponsiblePersonDropdownField(
+                        value = overrideResponsible,
+                        onValueChange = { overrideResponsible = it },
+                        label = "本次负责人",
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = overrideNotes,
+                        onValueChange = { overrideNotes = it },
+                        label = { Text("本次备注") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                val err = onOverrideSingleOccurrence(
+                                    overrideStart,
+                                    overrideEnd,
+                                    overrideResponsible,
+                                    overrideNotes
+                                )
+                                if (err != null) errorMsg = err else onDismiss()
                             }
+                        ) {
+                            Text("保存本次调整")
+                        }
+                        TextButton(onClick = { editingSingleOverride = false }) {
+                            Text("返回")
                         }
                     }
                 }
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("关闭")
+            if (!editingSingleOverride) {
+                TextButton(onClick = onDismiss) {
+                    Text("关闭")
+                }
             }
         }
     )
@@ -595,40 +1111,50 @@ fun EnterKidsModeDialog(
     onDismiss: () -> Unit
 ) {
     var selectedChildId by remember { mutableStateOf(children.firstOrNull()?.id.orEmpty()) }
+    var childMenuOpen by remember { mutableStateOf(false) }
     var newPin by remember { mutableStateOf("") }
     var confirmPin by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
+    val pickedChild = children.firstOrNull { it.id == selectedChildId } ?: children.firstOrNull()
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("进入儿童只读模式", fontWeight = FontWeight.Bold) },
+        title = { Text("进入儿童只读视图", fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (errorMsg != null) {
                     Text(errorMsg!!, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
                 }
-                Text("请选择要展示给哪位孩子查看时间表：", fontSize = 14.sp)
-                children.forEach { child ->
-                    val cColor = parseHexColor(child.colorHex)
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { selectedChildId = child.id },
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (selectedChildId == child.id) cColor.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant
+
+                Box {
+                    SelectorBoxField(
+                        label = "查看孩子",
+                        value = pickedChild?.nickname ?: "未添加孩子",
+                        leadingDotColor = pickedChild?.let { parseHexColor(it.colorHex) },
+                        onClick = { childMenuOpen = true },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    DropdownMenu(
+                        expanded = childMenuOpen,
+                        onDismissRequest = { childMenuOpen = false }
                     ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(12.dp)
-                                    .clip(CircleShape)
-                                    .background(cColor)
+                        children.forEach { child ->
+                            DropdownMenuItem(
+                                leadingIcon = {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(parseHexColor(child.colorHex))
+                                    )
+                                },
+                                text = { Text(child.nickname) },
+                                onClick = {
+                                    selectedChildId = child.id
+                                    childMenuOpen = false
+                                }
                             )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text(child.nickname, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -636,14 +1162,14 @@ fun EnterKidsModeDialog(
                 if (!isPinAlreadySet) {
                     HorizontalDivider()
                     Text(
-                        text = "首次开启儿童模式，请先设置 4-6 位家长数字密码（退出儿童模式时需验证）：",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium
+                        text = "首次使用请设置 4-6 位家长密码（退出儿童视图时需验证）：",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     OutlinedTextField(
                         value = newPin,
                         onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) newPin = it },
-                        label = { Text("设置家长密码（4-6位数字）") },
+                        label = { Text("家长密码（4-6位数字）") },
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                         singleLine = true,
@@ -652,7 +1178,7 @@ fun EnterKidsModeDialog(
                     OutlinedTextField(
                         value = confirmPin,
                         onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) confirmPin = it },
-                        label = { Text("再次确认家长密码") },
+                        label = { Text("确认家长密码") },
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                         singleLine = true,
@@ -666,7 +1192,7 @@ fun EnterKidsModeDialog(
                 onClick = {
                     val err = if (!isPinAlreadySet) {
                         if (newPin != confirmPin) {
-                            "两次输入的家长密码不一致"
+                            "两次输入的密码不一致"
                         } else {
                             onSetPinAndEnter(newPin, selectedChildId)
                         }
@@ -676,7 +1202,7 @@ fun EnterKidsModeDialog(
                     if (err != null) errorMsg = err else onDismiss()
                 }
             ) {
-                Text("进入儿童模式")
+                Text("进入")
             }
         },
         dismissButton = {
@@ -695,10 +1221,9 @@ fun UnlockParentPinDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("验证家长密码", fontWeight = FontWeight.Bold) },
+        title = { Text("输入家长密码", fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("请输入 4-6 位家长密码以切回家长管理模式：", fontSize = 14.sp)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (errorMsg != null) {
                     Text(errorMsg!!, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
                 }
@@ -710,7 +1235,7 @@ fun UnlockParentPinDialog(
                             errorMsg = null
                         }
                     },
-                    label = { Text("家长数字密码 (PIN)") },
+                    label = { Text("4-6 位数字密码") },
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                     singleLine = true,
@@ -730,11 +1255,12 @@ fun UnlockParentPinDialog(
                     }
                 }
             ) {
-                Text("验证解锁")
+                Text("解锁")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("继续留在儿童视图") }
+            TextButton(onClick = onDismiss) { Text("取消") }
         }
     )
 }
+

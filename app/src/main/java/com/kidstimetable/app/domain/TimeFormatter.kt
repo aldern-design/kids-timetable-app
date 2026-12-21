@@ -1,5 +1,7 @@
 package com.kidstimetable.app.domain
 
+import com.kidstimetable.app.model.CalendarViewType
+import com.kidstimetable.app.model.ChildProfile
 import com.kidstimetable.app.model.PresetPalette
 import com.kidstimetable.app.model.ScheduleTask
 import com.kidstimetable.app.model.ScheduleType
@@ -98,6 +100,77 @@ object TimeFormatter {
 
     fun weekdayChinese(dayOfWeekValue: Int): String {
         return PresetPalette.weekdayLabels[dayOfWeekValue] ?: "周一"
+    }
+
+    fun shortWeekdayChinese(dayOfWeekValue: Int): String {
+        return when (dayOfWeekValue) {
+            1 -> "一"
+            2 -> "二"
+            3 -> "三"
+            4 -> "四"
+            5 -> "五"
+            6 -> "六"
+            7 -> "日"
+            else -> "一"
+        }
+    }
+
+    fun timeSlotOptions(stepMinutes: Int = 15): List<String> {
+        val safeStep = stepMinutes.coerceIn(5, 60)
+        val slots = mutableListOf<String>()
+        var total = 0
+        while (total < 24 * 60) {
+            slots.add(normalizeTime24(total / 60, total % 60))
+            total += safeStep
+        }
+        if (slots.lastOrNull() != "23:59") {
+            slots.add("23:59")
+        }
+        return slots
+    }
+
+    fun plusMinutesClamped(hhMm: String, deltaMinutes: Int = 60): String {
+        val base = parseMinutes(hhMm)
+        if (base < 0) return "17:00"
+        val next = (base + deltaMinutes).coerceIn(15, 23 * 60 + 59)
+        return normalizeTime24(next / 60, next % 60)
+    }
+
+    fun formatShortPeriodTitle(
+        viewType: CalendarViewType,
+        selectedDate: LocalDate,
+        referenceYear: Int = LocalDate.now().year
+    ): String {
+        return when (viewType) {
+            CalendarViewType.DAY -> {
+                val prefix = if (selectedDate.year != referenceYear) "${selectedDate.year}年" else ""
+                "$prefix${selectedDate.monthValue}月${selectedDate.dayOfMonth}日 ${weekdayChinese(selectedDate.dayOfWeek.value)}"
+            }
+            CalendarViewType.WEEK -> formatChineseWeekRange(selectedDate)
+            CalendarViewType.MONTH -> formatChineseMonth(YearMonth.from(selectedDate))
+        }
+    }
+
+    fun summarizeChildrenSelection(children: List<ChildProfile>, selectedIds: Set<String>): String {
+        if (children.isEmpty()) return "未添加孩子"
+        val picked = children.filter { it.id in selectedIds }
+        return when {
+            picked.isEmpty() -> "请选择孩子"
+            picked.size == children.size && children.size > 1 -> "全部孩子（${children.size}人）"
+            picked.size <= 2 -> picked.joinToString("、") { it.nickname }
+            else -> "${picked.take(2).joinToString("、") { it.nickname }} 等${picked.size}人"
+        }
+    }
+
+    fun summarizeWeekdaysSelection(daysOfWeek: Set<Int>): String {
+        val sorted = daysOfWeek.sorted()
+        return when {
+            sorted.isEmpty() -> "请选择星期"
+            sorted == listOf(1, 2, 3, 4, 5, 6, 7) -> "每天"
+            sorted == listOf(1, 2, 3, 4, 5) -> "工作日（周一至周五）"
+            sorted == listOf(6, 7) -> "周末（周六、周日）"
+            else -> sorted.joinToString("、") { weekdayChinese(it) }
+        }
     }
 
     fun formatChineseDate(date: LocalDate): String {

@@ -30,9 +30,9 @@ import java.time.LocalDate
 import java.util.UUID
 
 enum class TopDestination(val label: String) {
-    TIMETABLE("时间表"),
-    FAMILY("家庭与孩子"),
-    CLOUD_SYNC("云同步")
+    TIMETABLE("日程"),
+    FAMILY("家庭"),
+    CLOUD_SYNC("同步")
 }
 
 data class TimetableUiState(
@@ -42,8 +42,8 @@ data class TimetableUiState(
     val currentTab: TopDestination = TopDestination.TIMETABLE,
     val calendarViewType: CalendarViewType = CalendarViewType.WEEK,
     val selectedDate: LocalDate = LocalDate.now(),
-    val showAll24HoursInDayView: Boolean = false,
-    val useGridInPhoneWeekView: Boolean = true,
+    val showAll24Hours: Boolean = false,
+    val useGridInPhoneWeekView: Boolean = false,
     val realtimeConnected: Boolean = false,
     val isSyncing: Boolean = false,
     val statusBanner: String? = null,
@@ -123,9 +123,9 @@ class TimetableController(
         )
     }
 
-    fun toggleDay24HourSlots() {
+    fun toggleShowAll24Hours() {
         val cur = _uiState.value
-        _uiState.value = cur.copy(showAll24HoursInDayView = !cur.showAll24HoursInDayView)
+        _uiState.value = cur.copy(showAll24Hours = !cur.showAll24Hours)
     }
 
     fun togglePhoneWeekLayout() {
@@ -896,7 +896,7 @@ class TimetableController(
             selectedDate = prev.selectedDate,
             currentTab = safeTab,
             calendarViewType = prev.calendarViewType,
-            showAll24HoursInDayView = prev.showAll24HoursInDayView,
+            showAll24Hours = prev.showAll24Hours,
             useGridInPhoneWeekView = prev.useGridInPhoneWeekView,
             realtimeConnected = realtimeConnected,
             isSyncing = isSyncing,
@@ -914,8 +914,8 @@ class TimetableController(
         selectedDate: LocalDate,
         currentTab: TopDestination = TopDestination.TIMETABLE,
         calendarViewType: CalendarViewType = CalendarViewType.WEEK,
-        showAll24HoursInDayView: Boolean = false,
-        useGridInPhoneWeekView: Boolean = true,
+        showAll24Hours: Boolean = false,
+        useGridInPhoneWeekView: Boolean = false,
         realtimeConnected: Boolean = false,
         isSyncing: Boolean = false,
         statusBanner: String? = null,
@@ -934,7 +934,7 @@ class TimetableController(
             currentTab = currentTab,
             calendarViewType = calendarViewType,
             selectedDate = selectedDate,
-            showAll24HoursInDayView = showAll24HoursInDayView,
+            showAll24Hours = showAll24Hours,
             useGridInPhoneWeekView = useGridInPhoneWeekView,
             realtimeConnected = realtimeConnected,
             isSyncing = isSyncing,

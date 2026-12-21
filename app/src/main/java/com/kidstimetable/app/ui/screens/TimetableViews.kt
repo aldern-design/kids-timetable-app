@@ -19,21 +19,20 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -57,7 +56,7 @@ import java.time.LocalDate
 import java.time.YearMonth
 
 // ============================================================================
-// 1. 日视图 (00:00 - 23:59 全天 24 小时时间轴 + 日程卡片，支持平板双栏)
+// 1. 日视图（默认仅显示有安排的活跃时段，可在 ⋮ 中展开全部 24 小时）
 // ============================================================================
 
 @Composable
@@ -69,7 +68,6 @@ fun DayTimetableView(
     showAll24Hours: Boolean,
     canEdit: Boolean,
     isWideScreen: Boolean,
-    onToggleShowAll24Hours: () -> Unit,
     onClickOccurrence: (ExpandedOccurrence) -> Unit,
     onRequestAddAtDate: (LocalDate) -> Unit
 ) {
@@ -77,109 +75,17 @@ fun DayTimetableView(
         ScheduleEngine.expandForDate(snapshot, selectedDate, childFilterId)
     }
 
-    if (isWideScreen) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            // 左侧：当日概览与按序清单
-            Card(
-                modifier = Modifier
-                    .weight(0.42f)
-                    .fillMaxHeight(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(16.dp)
-                ) {
-                    Text(
-                        text = "${TimeFormatter.formatChineseDate(selectedDate)} · 共 ${occurrences.size} 项安排",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    if (occurrences.isEmpty()) {
-                        EmptyDayNotice(
-                            canEdit = canEdit,
-                            onAdd = { onRequestAddAtDate(selectedDate) }
-                        )
-                    } else {
-                        LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            items(occurrences, key = { "${it.taskId}_${it.childId}_${it.date}" }) { occ ->
-                                OccurrenceCard(
-                                    occurrence = occ,
-                                    timeFormat = timeFormat,
-                                    onClick = { onClickOccurrence(occ) }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 右侧：完整 00:00 - 23:59 24 小时时间轴
-            Card(
-                modifier = Modifier
-                    .weight(0.58f)
-                    .fillMaxHeight(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(16.dp)
-                ) {
-                    Text(
-                        text = "全天 24 小时时间轴（00:00 - 23:59）",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    HourByHourTimelineList(
-                        occurrences = occurrences,
-                        timeFormat = timeFormat,
-                        showEmptyHours = true,
-                        onClickOccurrence = onClickOccurrence
-                    )
-                }
-            }
-        }
-    } else {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = if (isWideScreen) 24.dp else 12.dp, vertical = 8.dp),
+        contentAlignment = Alignment.TopCenter
+    ) {
         Column(
             modifier = Modifier
+                .widthIn(max = 820.dp)
                 .fillMaxSize()
-                .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "当日共 ${occurrences.size} 项安排",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
-                )
-                FilterChip(
-                    selected = showAll24Hours,
-                    onClick = onToggleShowAll24Hours,
-                    label = {
-                        Text(
-                            text = if (showAll24Hours) "已展开 00:00-23:59 全时段" else "展开 24 小时完整时间轴",
-                            fontSize = 12.sp
-                        )
-                    }
-                )
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-
             if (occurrences.isEmpty() && !showAll24Hours) {
                 EmptyDayNotice(
                     canEdit = canEdit,
@@ -213,21 +119,21 @@ private fun HourByHourTimelineList(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        contentPadding = PaddingValues(bottom = 80.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         items(hoursToDisplay, key = { it }) { hour ->
             val itemsInHour = groupedByHour[hour].orEmpty()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = if (itemsInHour.isEmpty()) 36.dp else 56.dp),
+                    .heightIn(min = if (itemsInHour.isEmpty()) 32.dp else 48.dp),
                 verticalAlignment = Alignment.Top
             ) {
                 Text(
                     text = TimeFormatter.formatHourSlot(hour, timeFormat),
                     modifier = Modifier
-                        .width(82.dp)
+                        .width(74.dp)
                         .padding(top = 6.dp),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
@@ -236,8 +142,8 @@ private fun HourByHourTimelineList(
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .padding(start = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                        .padding(start = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     if (itemsInHour.isEmpty()) {
                         HorizontalDivider(
@@ -260,7 +166,7 @@ private fun HourByHourTimelineList(
 }
 
 // ============================================================================
-// 2. 周视图 (周一至周日 7 天 × 24 小时网格，支持平板全宽 7 列与手机网格/清单切换)
+// 2. 周视图（手机默认：7日选择器 + 当日清单；平板或切换网格：周一至周日 7 列网格）
 // ============================================================================
 
 @Composable
@@ -269,11 +175,13 @@ fun WeekTimetableView(
     selectedDate: LocalDate,
     childFilterId: String?,
     timeFormat: TimeDisplayFormat,
+    showAll24Hours: Boolean,
+    canEdit: Boolean,
     isWideScreen: Boolean,
     useGridOnPhone: Boolean,
-    onTogglePhoneLayout: () -> Unit,
     onSelectDate: (LocalDate) -> Unit,
-    onClickOccurrence: (ExpandedOccurrence) -> Unit
+    onClickOccurrence: (ExpandedOccurrence) -> Unit,
+    onRequestAddAtDate: (LocalDate) -> Unit
 ) {
     val weekDates = remember(selectedDate) { TimeFormatter.weekDates(selectedDate) }
     val weekMap = remember(snapshot, selectedDate, childFilterId) {
@@ -284,34 +192,8 @@ fun WeekTimetableView(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = if (isWideScreen) 16.dp else 10.dp, vertical = 8.dp)
+            .padding(horizontal = if (isWideScreen) 16.dp else 12.dp, vertical = 6.dp)
     ) {
-        if (!isWideScreen) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "周一至周日 · 24 小时周程表",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                FilterChip(
-                    selected = !useGridOnPhone,
-                    onClick = onTogglePhoneLayout,
-                    label = {
-                        Text(
-                            text = if (useGridOnPhone) "切换为按日清单" else "切换为7日24h网格",
-                            fontSize = 12.sp
-                        )
-                    }
-                )
-            }
-        }
-
         if (isWideScreen || useGridOnPhone) {
             Week24HourGrid(
                 weekDates = weekDates,
@@ -319,54 +201,118 @@ fun WeekTimetableView(
                 selectedDate = selectedDate,
                 today = today,
                 timeFormat = timeFormat,
+                showAll24Hours = showAll24Hours,
+                canEdit = canEdit,
                 isWideScreen = isWideScreen,
                 onSelectDate = onSelectDate,
-                onClickOccurrence = onClickOccurrence
+                onClickOccurrence = onClickOccurrence,
+                onRequestAddAtDate = onRequestAddAtDate
             )
         } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                items(weekDates, key = { it.toString() }) { date ->
-                    val iso = date.toString()
-                    val dayList = weekMap[iso].orEmpty()
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            // 手机紧凑模式：顶部一至日 7 天选择条 + 选中当日清单
+            WeekDayStripSelector(
+                weekDates = weekDates,
+                weekMap = weekMap,
+                selectedDate = selectedDate,
+                today = today,
+                onSelectDate = onSelectDate
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+
+            val dayList = weekMap[selectedDate.toString()].orEmpty()
+            if (dayList.isEmpty()) {
+                EmptyDayNotice(
+                    canEdit = canEdit,
+                    onAdd = { onRequestAddAtDate(selectedDate) }
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 80.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(dayList, key = { "${it.taskId}_${it.childId}_${it.date}" }) { occ ->
+                        OccurrenceCard(
+                            occurrence = occ,
+                            timeFormat = timeFormat,
+                            onClick = { onClickOccurrence(occ) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WeekDayStripSelector(
+    weekDates: List<LocalDate>,
+    weekMap: Map<String, List<ExpandedOccurrence>>,
+    selectedDate: LocalDate,
+    today: LocalDate,
+    onSelectDate: (LocalDate) -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            weekDates.forEach { date ->
+                val isSelected = date == selectedDate
+                val isToday = date == today
+                val items = weekMap[date.toString()].orEmpty()
+
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable { onSelectDate(date) },
+                    shape = RoundedCornerShape(10.dp),
+                    color = when {
+                        isSelected -> MaterialTheme.colorScheme.primary
+                        isToday -> Color(0xFFFEF3C7)
+                        else -> Color.Transparent
+                    }
+                ) {
+                    Column(
+                        modifier = Modifier.padding(vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onSelectDate(date) },
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "${TimeFormatter.weekdayChinese(date.dayOfWeek.value)}（${date.monthValue}月${date.dayOfMonth}日）",
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (date == today) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = if (dayList.isEmpty()) "暂无安排" else "${dayList.size} 项安排",
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                        Text(
+                            text = TimeFormatter.shortWeekdayChinese(date.dayOfWeek.value),
+                            fontSize = 11.sp,
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f)
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
                             }
-                            if (dayList.isNotEmpty()) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    dayList.forEach { occ ->
-                                        OccurrenceCard(
-                                            occurrence = occ,
-                                            timeFormat = timeFormat,
-                                            compact = true,
-                                            onClick = { onClickOccurrence(occ) }
+                        )
+                        Text(
+                            text = date.dayOfMonth.toString(),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+                        )
+                        Row(
+                            modifier = Modifier.height(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            items.map { it.childColorHex }.distinct().take(3).forEach { hex ->
+                                Box(
+                                    modifier = Modifier
+                                        .size(5.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (isSelected) Color.White else parseHexColor(hex)
                                         )
-                                    }
-                                }
+                                )
                             }
                         }
                     }
@@ -383,12 +329,24 @@ private fun Week24HourGrid(
     selectedDate: LocalDate,
     today: LocalDate,
     timeFormat: TimeDisplayFormat,
+    showAll24Hours: Boolean,
+    canEdit: Boolean,
     isWideScreen: Boolean,
     onSelectDate: (LocalDate) -> Unit,
-    onClickOccurrence: (ExpandedOccurrence) -> Unit
+    onClickOccurrence: (ExpandedOccurrence) -> Unit,
+    onRequestAddAtDate: (LocalDate) -> Unit
 ) {
-    val hourColumnWidth = 74.dp
-    val phoneDayColumnWidth: Dp = 132.dp
+    val allOccurrences = remember(weekMap) { weekMap.values.flatten() }
+    if (allOccurrences.isEmpty() && !showAll24Hours) {
+        EmptyDayNotice(
+            canEdit = canEdit,
+            onAdd = { onRequestAddAtDate(selectedDate) }
+        )
+        return
+    }
+
+    val hourColumnWidth = 68.dp
+    val phoneDayColumnWidth: Dp = 124.dp
     val hScroll = rememberScrollState()
     val vScroll = rememberScrollState()
 
@@ -398,25 +356,35 @@ private fun Week24HourGrid(
         }
     }
 
+    val visibleHours = remember(allOccurrences, showAll24Hours) {
+        if (showAll24Hours) {
+            (0..23).toList()
+        } else {
+            allOccurrences
+                .map { (it.startMinutesOfDay / 60).coerceIn(0, 23) }
+                .distinct()
+                .sorted()
+        }
+    }
+
     Card(
         modifier = Modifier.fillMaxSize(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.surfaceVariant)
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // 顶部星期表头（周一 .. 周日）
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
             ) {
                 Box(
                     modifier = Modifier
                         .width(hourColumnWidth)
-                        .padding(vertical = 10.dp),
+                        .padding(vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("时段", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("时段", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
 
                 if (isWideScreen) {
@@ -424,7 +392,6 @@ private fun Week24HourGrid(
                         weekDates.forEach { date ->
                             WeekDayHeaderCell(
                                 date = date,
-                                count = weekMap[date.toString()]?.size ?: 0,
                                 isToday = date == today,
                                 isSelected = date == selectedDate,
                                 onClick = { onSelectDate(date) },
@@ -437,7 +404,6 @@ private fun Week24HourGrid(
                         weekDates.forEach { date ->
                             WeekDayHeaderCell(
                                 date = date,
-                                count = weekMap[date.toString()]?.size ?: 0,
                                 isToday = date == today,
                                 isSelected = date == selectedDate,
                                 onClick = { onSelectDate(date) },
@@ -450,17 +416,17 @@ private fun Week24HourGrid(
 
             HorizontalDivider()
 
-            // 00:00 - 23:00 共 24 个小时行
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(vScroll)
+                    .padding(bottom = 72.dp)
             ) {
-                (0..23).forEach { hour ->
+                visibleHours.forEach { hour ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 52.dp)
+                            .heightIn(min = 48.dp)
                             .border(width = 0.5.dp, color = MaterialTheme.colorScheme.surfaceVariant)
                     ) {
                         Box(
@@ -512,7 +478,6 @@ private fun Week24HourGrid(
 @Composable
 private fun WeekDayHeaderCell(
     date: LocalDate,
-    count: Int,
     isToday: Boolean,
     isSelected: Boolean,
     onClick: () -> Unit,
@@ -527,17 +492,17 @@ private fun WeekDayHeaderCell(
         modifier = modifier
             .background(bg)
             .clickable(onClick = onClick)
-            .padding(vertical = 8.dp, horizontal = 4.dp),
+            .padding(vertical = 6.dp, horizontal = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
             text = TimeFormatter.weekdayChinese(date.dayOfWeek.value),
             fontWeight = FontWeight.Bold,
-            fontSize = 13.sp,
+            fontSize = 12.sp,
             color = if (isToday) Color(0xFFB45309) else MaterialTheme.colorScheme.onSurface
         )
         Text(
-            text = "${date.monthValue}/${date.dayOfMonth} (${count})",
+            text = "${date.monthValue}/${date.dayOfMonth}",
             fontSize = 11.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -553,10 +518,10 @@ private fun WeekGridCell(
 ) {
     Column(
         modifier = modifier
-            .heightIn(min = 52.dp)
+            .heightIn(min = 48.dp)
             .border(0.5.dp, MaterialTheme.colorScheme.surfaceVariant)
             .padding(3.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         items.forEach { occ ->
             val cColor = parseHexColor(occ.childColorHex)
@@ -565,14 +530,14 @@ private fun WeekGridCell(
                     .fillMaxWidth()
                     .clickable { onClickOccurrence(occ) },
                 shape = RoundedCornerShape(6.dp),
-                color = if (occ.isOverridden) Color(0xFFFEF3C7) else cColor.copy(alpha = 0.15f),
-                border = BorderStroke(1.dp, if (occ.isOverridden) Color(0xFFF59E0B) else cColor.copy(alpha = 0.6f))
+                color = if (occ.isOverridden) Color(0xFFFEF3C7) else cColor.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, if (occ.isOverridden) Color(0xFFF59E0B) else cColor.copy(alpha = 0.45f))
             ) {
-                Column(modifier = Modifier.padding(horizontal = 5.dp, vertical = 4.dp)) {
+                Column(modifier = Modifier.padding(horizontal = 5.dp, vertical = 3.dp)) {
                     Text(
                         text = "${occ.childNickname} · ${TimeFormatter.formatTime(occ.startTime, timeFormat)}",
                         fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                         color = cColor,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -580,18 +545,10 @@ private fun WeekGridCell(
                     Text(
                         text = occ.title,
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 2,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (occ.isOverridden) {
-                        Text(
-                            text = "单次调课",
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color(0xFFB45309)
-                        )
-                    }
                 }
             }
         }
@@ -599,7 +556,7 @@ private fun WeekGridCell(
 }
 
 // ============================================================================
-// 3. 月视图 (周一起始月历网格 + 选中日期日程详情，支持平板双栏与手机上下联动)
+// 3. 月视图（周一起始极简月历网格 + 选中日期日程清单）
 // ============================================================================
 
 @Composable
@@ -630,7 +587,7 @@ fun MonthTimetableView(
         ) {
             Card(
                 modifier = Modifier
-                    .weight(0.58f)
+                    .weight(0.56f)
                     .fillMaxHeight(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
@@ -648,7 +605,7 @@ fun MonthTimetableView(
 
             Card(
                 modifier = Modifier
-                    .weight(0.42f)
+                    .weight(0.44f)
                     .fillMaxHeight(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
@@ -669,9 +626,9 @@ fun MonthTimetableView(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            contentPadding = PaddingValues(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            contentPadding = PaddingValues(bottom = 80.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             item {
                 Card(
@@ -691,7 +648,7 @@ fun MonthTimetableView(
             }
             item {
                 Text(
-                    text = "${TimeFormatter.formatChineseDate(selectedDate)} · 当日安排 (${selectedDayList.size})",
+                    text = "${selectedDate.monthValue}月${selectedDate.dayOfMonth}日 ${TimeFormatter.weekdayChinese(selectedDate.dayOfWeek.value)}",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold
                 )
@@ -728,20 +685,20 @@ private fun MonthCalendarGridContent(
     val today = LocalDate.now()
     val weeks = remember(gridDates) { gridDates.chunked(7) }
 
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(modifier = Modifier.fillMaxWidth()) {
             (1..7).forEach { dow ->
                 Text(
-                    text = TimeFormatter.weekdayChinese(dow),
+                    text = TimeFormatter.shortWeekdayChinese(dow),
                     modifier = Modifier.weight(1f),
                     textAlign = TextAlign.Center,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
-        HorizontalDivider()
+        HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
 
         weeks.forEach { week ->
             Row(
@@ -757,20 +714,20 @@ private fun MonthCalendarGridContent(
                     Surface(
                         modifier = Modifier
                             .weight(1f)
-                            .height(64.dp)
+                            .height(50.dp)
                             .clickable { onSelectDate(date) },
                         shape = RoundedCornerShape(8.dp),
                         color = when {
                             isSelected -> MaterialTheme.colorScheme.primaryContainer
                             isToday -> Color(0xFFFEF3C7)
-                            else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (inMonth) 0.35f else 0.12f)
+                            else -> Color.Transparent
                         },
                         border = if (isSelected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null
                     ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(4.dp),
+                                .padding(vertical = 6.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.SpaceBetween
                         ) {
@@ -778,31 +735,26 @@ private fun MonthCalendarGridContent(
                                 text = date.dayOfMonth.toString(),
                                 fontSize = 13.sp,
                                 fontWeight = if (isSelected || isToday) FontWeight.Bold else FontWeight.Normal,
-                                color = if (inMonth) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                                color = if (inMonth) {
+                                    MaterialTheme.colorScheme.onSurface
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+                                }
                             )
 
-                            if (list.isNotEmpty()) {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    list.map { it.childColorHex }.distinct().take(3).forEach { hex ->
-                                        Box(
-                                            modifier = Modifier
-                                                .size(6.dp)
-                                                .clip(CircleShape)
-                                                .background(parseHexColor(hex))
-                                        )
-                                    }
+                            Row(
+                                modifier = Modifier.height(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                list.map { it.childColorHex }.distinct().take(3).forEach { hex ->
+                                    Box(
+                                        modifier = Modifier
+                                            .size(5.dp)
+                                            .clip(CircleShape)
+                                            .background(parseHexColor(hex))
+                                    )
                                 }
-                                Text(
-                                    text = "${list.size}项",
-                                    fontSize = 10.sp,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            } else {
-                                Spacer(modifier = Modifier.height(10.dp))
                             }
                         }
                     }
@@ -823,28 +775,18 @@ private fun SelectedDayAgendaPane(
     modifier: Modifier = Modifier
 ) {
     Column(modifier = modifier) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = TimeFormatter.formatChineseDate(selectedDate),
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
-            )
-            if (canEdit) {
-                OutlinedButton(onClick = { onRequestAddAtDate(selectedDate) }) {
-                    Text("+ 添加", fontSize = 12.sp)
-                }
-            }
-        }
+        Text(
+            text = "${selectedDate.monthValue}月${selectedDate.dayOfMonth}日 ${TimeFormatter.weekdayChinese(selectedDate.dayOfWeek.value)}",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold
+        )
         Spacer(modifier = Modifier.height(10.dp))
         if (occurrences.isEmpty()) {
             EmptyDayNotice(canEdit = canEdit, onAdd = { onRequestAddAtDate(selectedDate) })
         } else {
             LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 72.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
                 items(occurrences, key = { "${it.taskId}_${it.childId}_${it.date}" }) { occ ->
@@ -862,28 +804,28 @@ private fun SelectedDayAgendaPane(
 @Composable
 private fun EmptyDayNotice(canEdit: Boolean, onAdd: () -> Unit) {
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(24.dp),
+                .padding(vertical = 28.dp, horizontal = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text("当天暂无课程或活动安排", fontWeight = FontWeight.SemiBold)
             Text(
-                text = if (canEdit) "家长可点击下方按钮添加单日或每周重复安排" else "好好休息，享受轻松时光！",
-                fontSize = 13.sp,
+                text = "暂无日程",
+                fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             if (canEdit) {
-                Button(onClick = onAdd) {
-                    Text("+ 新增当日日程")
+                TextButton(onClick = onAdd) {
+                    Text("+ 添加日程")
                 }
             }
         }
     }
 }
+

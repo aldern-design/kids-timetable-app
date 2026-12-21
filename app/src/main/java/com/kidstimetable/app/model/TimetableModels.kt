@@ -28,7 +28,7 @@ enum class CalendarViewType(val label: String) {
 
 enum class ScheduleType(val label: String) {
     WEEKLY("每周重复"),
-    SINGLE_DATE("单次指定日期")
+    SINGLE_DATE("单次日期")
 }
 
 enum class ExceptionType(val label: String) {
@@ -190,7 +190,8 @@ object PresetPalette {
         "艺术" to "#DB2777",
         "生活" to "#D97706",
         "出行" to "#0891B2",
-        "休息" to "#7C3AED"
+        "休息" to "#7C3AED",
+        "其他" to "#64748B"
     )
 
     val weekdayLabels = mapOf(

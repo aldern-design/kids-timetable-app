@@ -1,17 +1,15 @@
 package com.kidstimetable.app.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,10 +19,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -52,13 +50,14 @@ import com.kidstimetable.app.data.TimetableUiState
 import com.kidstimetable.app.model.ChildProfile
 import com.kidstimetable.app.model.PresetPalette
 import com.kidstimetable.app.model.SyncBackendMode
+import com.kidstimetable.app.ui.components.CollapsibleCardSection
+import com.kidstimetable.app.ui.components.SelectorBoxField
 import com.kidstimetable.app.ui.theme.parseHexColor
 
 // ============================================================================
-// 1. 家庭与孩子管理页（仅家长权限可访问：家庭名称、家长邀请码、多孩子档案、儿童邀请码、家长 PIN）
+// 1. 家庭管理页（极简列表 + 下拉菜单 + 折叠卡片）
 // ============================================================================
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun FamilyManagementScreen(
     state: TimetableUiState,
@@ -71,6 +70,7 @@ fun FamilyManagementScreen(
     val clipboard = LocalClipboardManager.current
     val family = state.activeSnapshot.family
     val children = state.activeSnapshot.children
+    val isPinSet = state.persisted.pinGuard.isPinSet
 
     var familyNameDraft by remember(family.name) { mutableStateOf(family.name) }
     var editingChild by remember { mutableStateOf<ChildProfile?>(null) }
@@ -85,23 +85,34 @@ fun FamilyManagementScreen(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        contentPadding = PaddingValues(vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         if (copyFeedback != null) {
             item {
-                Surface(color = Color(0xFFDCFCE7), shape = RoundedCornerShape(10.dp)) {
-                    Text(
-                        text = copyFeedback!!,
-                        color = Color(0xFF166534),
-                        modifier = Modifier.padding(12.dp),
-                        fontSize = 13.sp
-                    )
+                Surface(color = Color(0xFFDCFCE7), shape = RoundedCornerShape(8.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = copyFeedback.orEmpty(),
+                            color = Color(0xFF166534),
+                            fontSize = 13.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { copyFeedback = null }) {
+                            Text("关闭", fontSize = 12.sp)
+                        }
+                    }
                 }
             }
         }
 
-        // 家庭信息与家长邀请码
+        // 核心常驻卡片：孩子列表 + 右侧 ⋮ 菜单
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Column(
@@ -110,140 +121,85 @@ fun FamilyManagementScreen(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("家庭信息与双家长共享邀请码", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = familyNameDraft,
-                            onValueChange = { familyNameDraft = it },
-                            label = { Text("家庭名称") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Button(onClick = { onUpdateFamilyName(familyNameDraft) }) {
-                            Text("保存名称")
-                        }
-                    }
-
-                    if (family.parentInviteCode.isNotBlank()) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "家长邀请码：${family.parentInviteCode}",
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                                    )
-                                    Text(
-                                        text = "另一位家长（爸爸/妈妈）用自己账号登录后输入此码，即可双端同步共同编辑。",
-                                        fontSize = 12.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        clipboard.setText(AnnotatedString(family.parentInviteCode))
-                                        copyFeedback = "已复制家长邀请码：${family.parentInviteCode}"
-                                    }
-                                ) {
-                                    Text("复制")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 孩子档案与儿童只读邀请码
-        item {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
-                            Text("孩子档案管理（支持多孩家庭）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            Text("仅需昵称与代表色，保护儿童隐私；每个孩子拥有专属只读邀请码。", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
+                        Text(
+                            text = "孩子档案（${children.size}）",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
                         Button(onClick = { addingNewChild = true }) {
                             Text("+ 添加孩子")
                         }
                     }
 
                     children.forEach { child ->
-                        val cColor = parseHexColor(child.colorHex)
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(16.dp)
-                                            .clip(CircleShape)
-                                            .background(cColor)
-                                    )
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Column {
-                                        Text(child.nickname, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                                        Text(
-                                            text = "儿童设备只读邀请码：${child.childInviteCode}",
-                                            fontSize = 12.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
+                        ChildProfileCompactRow(
+                            child = child,
+                            canRemove = children.size > 1,
+                            onCopyInvite = {
+                                clipboard.setText(AnnotatedString(child.childInviteCode))
+                                copyFeedback = "已复制「${child.nickname}」儿童邀请码：${child.childInviteCode}"
+                            },
+                            onEdit = { editingChild = child },
+                            onRemove = { onDeleteChild(child.id) }
+                        )
+                    }
+                }
+            }
+        }
 
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    TextButton(
-                                        onClick = {
-                                            clipboard.setText(AnnotatedString(child.childInviteCode))
-                                            copyFeedback = "已复制「${child.nickname}」儿童邀请码：${child.childInviteCode}"
-                                        }
-                                    ) {
-                                        Text("复制邀请码")
-                                    }
-                                    TextButton(onClick = { editingChild = child }) {
-                                        Text("编辑")
-                                    }
-                                    if (children.size > 1) {
-                                        TextButton(
-                                            onClick = { onDeleteChild(child.id) }
-                                        ) {
-                                            Text("移除", color = MaterialTheme.colorScheme.error)
-                                        }
-                                    }
+        // 折叠项 1：家庭名称与家长邀请码
+        item {
+            CollapsibleCardSection(
+                title = "家庭名称与家长邀请码",
+                summary = family.name,
+                initiallyExpanded = false
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = familyNameDraft,
+                        onValueChange = { familyNameDraft = it },
+                        label = { Text("家庭名称") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(onClick = { onUpdateFamilyName(familyNameDraft) }) {
+                        Text("保存")
+                    }
+                }
+
+                if (family.parentInviteCode.isNotBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "家长邀请码：${family.parentInviteCode}",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            TextButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(family.parentInviteCode))
+                                    copyFeedback = "已复制家长邀请码：${family.parentInviteCode}"
                                 }
+                            ) {
+                                Text("复制")
                             }
                         }
                     }
@@ -251,80 +207,72 @@ fun FamilyManagementScreen(
             }
         }
 
-        // 家长密码 (PIN) 设置卡片
+        // 折叠项 2：家长密码 (PIN)
         item {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    val isSet = state.persisted.pinGuard.isPinSet
-                    Text("同机儿童模式 · 家长密码 (PIN) 保护", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Text(
-                        text = if (isSet) "当前状态：已设置家长密码。把手机/平板交给孩子查看儿童模式后，需输入此密码才能切回家长模式。"
-                        else "当前状态：尚未设置家长密码。建议设置 4-6 位数字密码，防止孩子误改时间表。",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+            CollapsibleCardSection(
+                title = "家长密码 (PIN)",
+                summary = if (isPinSet) "已设置" else "未设置",
+                initiallyExpanded = !isPinSet
+            ) {
+                if (pinFeedback != null) {
+                    Text(pinFeedback.orEmpty(), fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
+                }
 
-                    if (pinFeedback != null) {
-                        Text(pinFeedback!!, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
-                    }
-
-                    if (isSet) {
-                        OutlinedTextField(
-                            value = oldPinInput,
-                            onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) oldPinInput = it },
-                            label = { Text("原家长密码") },
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
+                if (isPinSet) {
                     OutlinedTextField(
-                        value = newPinInput,
-                        onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) newPinInput = it },
-                        label = { Text(if (isSet) "新家长密码（4-6位数字）" else "设置家长密码（4-6位数字）") },
+                        value = oldPinInput,
+                        onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) oldPinInput = it },
+                        label = { Text("原密码") },
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Button(
-                        onClick = {
-                            val err = onConfigurePin(oldPinInput, newPinInput)
-                            if (err != null) {
-                                pinFeedback = err
-                            } else {
-                                oldPinInput = ""
-                                newPinInput = ""
-                                pinFeedback = "家长密码已成功更新！"
-                            }
+                }
+                OutlinedTextField(
+                    value = newPinInput,
+                    onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) newPinInput = it },
+                    label = { Text(if (isPinSet) "新密码（4-6位数字）" else "设置密码（4-6位数字）") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = {
+                        val err = onConfigurePin(oldPinInput, newPinInput)
+                        if (err != null) {
+                            pinFeedback = err
+                        } else {
+                            oldPinInput = ""
+                            newPinInput = ""
+                            pinFeedback = "家长密码已保存"
                         }
-                    ) {
-                        Text(if (isSet) "修改家长密码" else "保存家长密码")
                     }
+                ) {
+                    Text(if (isPinSet) "更新密码" else "保存密码")
                 }
             }
         }
 
+        // 折叠项 3：本地体验数据重置
         if (state.persisted.syncBackendMode == SyncBackendMode.LOCAL_DEMO) {
             item {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                CollapsibleCardSection(
+                    title = "本地示例数据",
+                    summary = "体验模式",
+                    initiallyExpanded = false
+                ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("恢复本地示例课程表", fontWeight = FontWeight.Bold)
-                            Text("将本地体验模式恢复为初始的“乐乐、朵朵”示例安排。", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
+                        Text(
+                            text = "恢复初始示例日程",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                         OutlinedButton(onClick = onResetDemoData) {
                             Text("重置示例数据")
                         }
@@ -348,7 +296,90 @@ fun FamilyManagementScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChildProfileCompactRow(
+    child: ChildProfile,
+    canRemove: Boolean,
+    onCopyInvite: () -> Unit,
+    onEdit: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val cColor = parseHexColor(child.colorHex)
+    var menuOpen by remember { mutableStateOf(false) }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+        shape = RoundedCornerShape(10.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(12.dp)
+                        .clip(CircleShape)
+                        .background(cColor)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(child.nickname, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            }
+
+            Box {
+                Surface(
+                    modifier = Modifier.clickable { menuOpen = true },
+                    color = Color.Transparent,
+                    shape = RoundedCornerShape(6.dp)
+                ) {
+                    Text(
+                        text = "⋮",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+
+                DropdownMenu(
+                    expanded = menuOpen,
+                    onDismissRequest = { menuOpen = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("复制儿童邀请码（${child.childInviteCode}）") },
+                        onClick = {
+                            menuOpen = false
+                            onCopyInvite()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("编辑") },
+                        onClick = {
+                            menuOpen = false
+                            onEdit()
+                        }
+                    )
+                    if (canRemove) {
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text("移除", color = MaterialTheme.colorScheme.error) },
+                            onClick = {
+                                menuOpen = false
+                                onRemove()
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun ChildProfileEditorDialog(
     initial: ChildProfile?,
@@ -357,43 +388,63 @@ private fun ChildProfileEditorDialog(
 ) {
     var nickname by remember { mutableStateOf(initial?.nickname.orEmpty()) }
     var colorHex by remember { mutableStateOf(initial?.colorHex ?: PresetPalette.childColors.first().first) }
+    var colorMenuOpen by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    val selectedColorLabel = PresetPalette.childColors
+        .firstOrNull { it.first.equals(colorHex, ignoreCase = true) }
+        ?.second ?: "自定义颜色"
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (initial == null) "添加孩子档案" else "编辑孩子档案", fontWeight = FontWeight.Bold) },
+        title = { Text(if (initial == null) "添加孩子" else "编辑孩子", fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (errorMsg != null) {
-                    Text(errorMsg!!, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+                    Text(errorMsg.orEmpty(), color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
                 }
                 OutlinedTextField(
                     value = nickname,
                     onValueChange = { nickname = it; errorMsg = null },
-                    label = { Text("孩子昵称（如：乐乐、朵朵、小宝）") },
+                    label = { Text("昵称") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Text("选择专属颜色标签：", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    PresetPalette.childColors.forEach { (hex, label) ->
-                        val c = parseHexColor(hex)
-                        FilterChip(
-                            selected = colorHex.equals(hex, ignoreCase = true),
-                            onClick = { colorHex = hex },
-                            leadingIcon = {
-                                Box(
-                                    modifier = Modifier
-                                        .size(12.dp)
-                                        .clip(CircleShape)
-                                        .background(c)
-                                )
-                            },
-                            label = { Text(label) }
-                        )
+                Box {
+                    SelectorBoxField(
+                        label = "代表颜色",
+                        value = selectedColorLabel,
+                        leadingDotColor = parseHexColor(colorHex),
+                        onClick = { colorMenuOpen = true },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    DropdownMenu(
+                        expanded = colorMenuOpen,
+                        onDismissRequest = { colorMenuOpen = false }
+                    ) {
+                        PresetPalette.childColors.forEach { (hex, label) ->
+                            val active = colorHex.equals(hex, ignoreCase = true)
+                            DropdownMenuItem(
+                                leadingIcon = {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(12.dp)
+                                            .clip(CircleShape)
+                                            .background(parseHexColor(hex))
+                                    )
+                                },
+                                text = {
+                                    Text(
+                                        text = if (active) "✓ $label" else label,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    colorHex = hex
+                                    colorMenuOpen = false
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -415,8 +466,13 @@ private fun ChildProfileEditorDialog(
 }
 
 // ============================================================================
-// 2. 云同步与多账号设置页（本地体验模式 + Supabase 双家长/儿童独立只读账号同步）
+// 2. 云同步页（紧凑状态栏 + 分步折叠手风琴 + 绑定方式下拉框）
 // ============================================================================
+
+private enum class FamilyBindMode(val label: String) {
+    JOIN_BY_CODE("输入邀请码加入"),
+    CREATE_NEW("创建新家庭")
+}
 
 @Composable
 fun CloudSyncScreen(
@@ -431,6 +487,8 @@ fun CloudSyncScreen(
 ) {
     val perms = state.permissions
     val session = state.persisted.cloudSession
+    val isCloud = state.persisted.syncBackendMode == SyncBackendMode.SUPABASE_CLOUD
+    val hasEndpoint = session.supabaseUrl.isNotBlank() && session.supabaseAnonKey.isNotBlank()
 
     var urlDraft by remember(session.supabaseUrl) { mutableStateOf(session.supabaseUrl) }
     var anonKeyDraft by remember(session.supabaseAnonKey) { mutableStateOf(session.supabaseAnonKey) }
@@ -439,41 +497,55 @@ fun CloudSyncScreen(
     var familyNameDraft by remember { mutableStateOf("阳光幸福家") }
     var displayNameDraft by remember { mutableStateOf("妈妈") }
     var inviteCodeDraft by remember { mutableStateOf("") }
+    var bindMode by remember { mutableStateOf(FamilyBindMode.JOIN_BY_CODE) }
+    var bindModeMenuOpen by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        contentPadding = PaddingValues(vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 状态总览卡片
+        // 顶部精简状态栏
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                Column(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("多设备云同步状态", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Text("当前数据源：${state.persisted.syncBackendMode.label}")
-                    Text("最近同步：${state.activeSnapshot.lastSyncedLabel}", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-                    if (state.persisted.syncBackendMode == SyncBackendMode.SUPABASE_CLOUD) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            text = if (state.realtimeConnected) "实时通道：WebSocket 已连接（任一家长修改将自动刷新）"
-                            else "实时通道：重连或离线缓存模式（仍可正常浏览本地缓存日程）",
-                            fontSize = 13.sp,
-                            color = if (state.realtimeConnected) Color(0xFF047857) else Color(0xFFB45309)
+                            text = state.persisted.syncBackendMode.label,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
                         )
+                        val syncDetail = if (isCloud) {
+                            val rt = if (state.realtimeConnected) "实时已连接" else "离线缓存"
+                            "$rt · ${state.activeSnapshot.lastSyncedLabel}"
+                        } else {
+                            state.activeSnapshot.lastSyncedLabel
+                        }
+                        Text(
+                            text = syncDetail,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (isCloud && session.hasJoinedFamily) {
+                        OutlinedButton(onClick = onRefreshNow, enabled = !state.isSyncing) {
+                            Text("刷新")
+                        }
                     }
                 }
             }
         }
 
-        // 若当前为儿童独立只读账号：仅提供刷新与退出，严禁越权配置或切家长模式
+        // 儿童独立只读账号：极简只读面板
         if (perms.isChildIndependentAccount) {
             item {
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -483,21 +555,14 @@ fun CloudSyncScreen(
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text("儿童独立只读账号", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text("登录邮箱：${session.userEmail}")
-                        Text("所属家庭：${state.activeSnapshot.family.name}")
+                        Text("儿童只读账号：${session.userEmail}", fontWeight = FontWeight.SemiBold)
                         Text(
-                            text = "说明：儿童独立账号仅用于查看自己的课程与活动安排，无法修改内容，也不支持切换家长模式。",
+                            text = "所属家庭：${state.activeSnapshot.family.name}",
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Button(onClick = onRefreshNow) {
-                                Text("立即刷新日程")
-                            }
-                            OutlinedButton(onClick = onSignOut) {
-                                Text("退出儿童账号")
-                            }
+                        OutlinedButton(onClick = onSignOut) {
+                            Text("退出账号")
                         }
                     }
                 }
@@ -505,7 +570,7 @@ fun CloudSyncScreen(
             return@LazyColumn
         }
 
-        // 若在家长设备上开启了同设备儿童模式：锁定云配置修改
+        // 同机儿童模式：锁定配置修改
         if (perms.isParentDeviceKidsMode) {
             item {
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -513,15 +578,14 @@ fun CloudSyncScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text("当前处于同机儿童只读模式", fontWeight = FontWeight.Bold)
-                        Text("如需配置云同步或切换账号，请先点击顶部「家长密码解锁」返回家长管理模式。", fontSize = 13.sp)
-                        if (session.hasJoinedFamily) {
-                            Button(onClick = onRefreshNow) {
-                                Text("刷新最新日程")
-                            }
-                        }
+                        Text("当前为儿童只读视图", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "请点击右上角「解锁」返回家长模式后再调整云同步。",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -530,9 +594,9 @@ fun CloudSyncScreen(
 
         if (localError != null) {
             item {
-                Surface(color = Color(0xFFFEE2E2), shape = RoundedCornerShape(10.dp)) {
+                Surface(color = Color(0xFFFEE2E2), shape = RoundedCornerShape(8.dp)) {
                     Text(
-                        text = localError!!,
+                        text = localError.orEmpty(),
                         color = Color(0xFFB91C1C),
                         modifier = Modifier.padding(12.dp),
                         fontSize = 13.sp
@@ -541,207 +605,188 @@ fun CloudSyncScreen(
             }
         }
 
-        // 第一步：配置 Supabase URL 与 Anon Key
+        // 步骤 1：服务器连接
         item {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text("第一步：连接 Supabase 云服务", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Text(
-                        text = "未配置前可直接使用「本地体验模式」。配置免费 Supabase 后（先在 SQL Editor 运行仓库内 supabase/schema.sql），即可支持父母双账号实时同步与儿童平板独立只读登录。",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+            CollapsibleCardSection(
+                title = "1. 服务器连接",
+                summary = if (hasEndpoint) "已配置" else "未配置",
+                initiallyExpanded = !hasEndpoint
+            ) {
+                OutlinedTextField(
+                    value = urlDraft,
+                    onValueChange = { urlDraft = it; localError = null },
+                    label = { Text("Supabase URL") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = anonKeyDraft,
+                    onValueChange = { anonKeyDraft = it; localError = null },
+                    label = { Text("Anon Key") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { localError = onSaveEndpoint(urlDraft, anonKeyDraft) }) {
+                        Text("保存连接")
+                    }
+                    if (isCloud) {
+                        OutlinedButton(onClick = onSwitchToLocalDemo) {
+                            Text("切回本地体验")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 步骤 2：账号登录
+        item {
+            CollapsibleCardSection(
+                title = "2. 账号登录",
+                summary = if (session.isAuthenticated) session.userEmail else "未登录",
+                initiallyExpanded = hasEndpoint && !session.isAuthenticated
+            ) {
+                if (session.isAuthenticated) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(session.userEmail, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Text(
+                                text = if (session.hasJoinedFamily) session.accountRole.label else "未绑定家庭",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        OutlinedButton(onClick = onSignOut) {
+                            Text("退出账号")
+                        }
+                    }
+                } else {
                     OutlinedTextField(
-                        value = urlDraft,
-                        onValueChange = { urlDraft = it; localError = null },
-                        label = { Text("Supabase Project URL (https://xxx.supabase.co)") },
+                        value = emailDraft,
+                        onValueChange = { emailDraft = it },
+                        label = { Text("邮箱") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
-                        value = anonKeyDraft,
-                        onValueChange = { anonKeyDraft = it; localError = null },
-                        label = { Text("Supabase anon public 密钥") },
+                        value = passwordDraft,
+                        onValueChange = { passwordDraft = it },
+                        label = { Text("密码（至少6位）") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = {
-                                localError = onSaveEndpoint(urlDraft, anonKeyDraft)
-                            }
+                            onClick = { onAuthenticate(emailDraft, passwordDraft, false) },
+                            enabled = !state.isSyncing
                         ) {
-                            Text("保存连接配置")
+                            Text("登录")
                         }
-                        if (state.persisted.syncBackendMode == SyncBackendMode.SUPABASE_CLOUD) {
-                            OutlinedButton(onClick = onSwitchToLocalDemo) {
-                                Text("切回本地体验模式")
-                            }
+                        OutlinedButton(
+                            onClick = { onAuthenticate(emailDraft, passwordDraft, true) },
+                            enabled = !state.isSyncing
+                        ) {
+                            Text("注册")
                         }
                     }
                 }
             }
         }
 
-        // 第二步：注册或登录独立账号
-        item {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text("第二步：家长 / 儿童独立账号登录", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Text(
-                        text = "爸爸、妈妈及孩子平板请分别使用各自邮箱注册独立账号。",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    if (session.isAuthenticated) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("当前已登录：${session.userEmail}", fontWeight = FontWeight.Bold)
-                                    Text(
-                                        text = if (session.hasJoinedFamily) "已绑定家庭（${session.accountRole.label}）" else "尚未绑定家庭，请在下方创建或输入邀请码加入",
-                                        fontSize = 12.sp
-                                    )
-                                }
-                                OutlinedButton(onClick = onSignOut) {
-                                    Text("退出账号")
-                                }
-                            }
-                        }
-                    } else {
-                        OutlinedTextField(
-                            value = emailDraft,
-                            onValueChange = { emailDraft = it },
-                            label = { Text("邮箱账号") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = passwordDraft,
-                            onValueChange = { passwordDraft = it },
-                            label = { Text("登录密码（至少 6 位）") },
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Button(
-                                onClick = { onAuthenticate(emailDraft, passwordDraft, false) },
-                                enabled = !state.isSyncing
-                            ) {
-                                Text("登录现有账号")
-                            }
-                            OutlinedButton(
-                                onClick = { onAuthenticate(emailDraft, passwordDraft, true) },
-                                enabled = !state.isSyncing
-                            ) {
-                                Text("注册新账号")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 第三步：创建家庭或通过家长/儿童邀请码加入家庭
+        // 步骤 3：绑定家庭（通过下拉框切换「输入邀请码加入」与「创建新家庭」）
         if (session.isAuthenticated) {
             item {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Text("第三步：绑定家庭与角色权限", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-
-                        if (session.hasJoinedFamily) {
-                            Text("当前已同步家庭：「${state.activeSnapshot.family.name}」", fontWeight = FontWeight.SemiBold)
-                            if (state.activeSnapshot.family.parentInviteCode.isNotBlank()) {
-                                Text("家长邀请码：${state.activeSnapshot.family.parentInviteCode}（可在“家庭与孩子”页查看各孩子的儿童邀请码）", fontSize = 13.sp)
-                            }
-                            Button(onClick = onRefreshNow, enabled = !state.isSyncing) {
-                                Text("立即手动同步最新数据")
-                            }
-                            HorizontalDivider()
-                        }
-
-                        OutlinedTextField(
-                            value = displayNameDraft,
-                            onValueChange = { displayNameDraft = it },
-                            label = { Text("您的称呼（如：妈妈、爸爸、乐乐）") },
-                            singleLine = true,
+                CollapsibleCardSection(
+                    title = "3. 绑定家庭",
+                    summary = if (session.hasJoinedFamily) state.activeSnapshot.family.name else "未绑定",
+                    initiallyExpanded = !session.hasJoinedFamily
+                ) {
+                    Box {
+                        SelectorBoxField(
+                            label = "绑定方式",
+                            value = bindMode.label,
+                            onClick = { bindModeMenuOpen = true },
                             modifier = Modifier.fillMaxWidth()
                         )
-
-                        Text("方式 A：我是第一位家长，创建新家庭", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        DropdownMenu(
+                            expanded = bindModeMenuOpen,
+                            onDismissRequest = { bindModeMenuOpen = false }
                         ) {
-                            OutlinedTextField(
-                                value = familyNameDraft,
-                                onValueChange = { familyNameDraft = it },
-                                label = { Text("新家庭名称") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Button(
-                                onClick = { onCreateCloudFamily(familyNameDraft, displayNameDraft) },
-                                enabled = !state.isSyncing
+                            FamilyBindMode.entries.forEach { mode ->
+                                val active = bindMode == mode
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (active) "✓ ${mode.label}" else mode.label,
+                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        bindMode = mode
+                                        bindModeMenuOpen = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = displayNameDraft,
+                        onValueChange = { displayNameDraft = it },
+                        label = { Text("您的称呼") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    when (bindMode) {
+                        FamilyBindMode.JOIN_BY_CODE -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("创建家庭")
+                                OutlinedTextField(
+                                    value = inviteCodeDraft,
+                                    onValueChange = { inviteCodeDraft = it.uppercase() },
+                                    label = { Text("邀请码（PR-... 或 KD-...）") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Button(
+                                    onClick = { onJoinCloudFamily(inviteCodeDraft, displayNameDraft) },
+                                    enabled = !state.isSyncing
+                                ) {
+                                    Text("加入")
+                                }
                             }
                         }
 
-                        HorizontalDivider()
-
-                        Text(
-                            text = "方式 B：输入邀请码加入现有家庭（输入 PR-... 成为共同管理家长；输入 KD-... 绑定为儿童只读设备）",
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 13.sp
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedTextField(
-                                value = inviteCodeDraft,
-                                onValueChange = { inviteCodeDraft = it.uppercase() },
-                                label = { Text("家长邀请码 (PR-...) 或 儿童邀请码 (KD-...)") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Button(
-                                onClick = { onJoinCloudFamily(inviteCodeDraft, displayNameDraft) },
-                                enabled = !state.isSyncing,
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
+                        FamilyBindMode.CREATE_NEW -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("加入家庭")
+                                OutlinedTextField(
+                                    value = familyNameDraft,
+                                    onValueChange = { familyNameDraft = it },
+                                    label = { Text("新家庭名称") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Button(
+                                    onClick = { onCreateCloudFamily(familyNameDraft, displayNameDraft) },
+                                    enabled = !state.isSyncing
+                                ) {
+                                    Text("创建")
+                                }
                             }
                         }
                     }
@@ -750,3 +795,4 @@ fun CloudSyncScreen(
         }
     }
 }
+
