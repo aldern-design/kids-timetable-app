@@ -105,6 +105,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        runCatching { ChineseTtsSpeaker.warmUp(this) }
         enableEdgeToEdge()
         setContent {
             KidsTimetableTheme {
@@ -117,6 +118,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun KidsTimetableRoot(controller: TimetableController) {
     val state by controller.uiState.collectAsState()
+    val ttsUiState by ChineseTtsSpeaker.uiState.collectAsState()
     val context = LocalContext.current
     val config = LocalConfiguration.current
     val isTabletWide = config.screenWidthDp >= 720
@@ -350,15 +352,37 @@ fun KidsTimetableRoot(controller: TimetableController) {
     val selectedOcc = activeOccurrence
     if (selectedOcc != null) {
         val rawTask = state.activeSnapshot.tasks.firstOrNull { it.id == selectedOcc.taskId }
+        val speechText = remember(selectedOcc, state.persisted.timeDisplayFormat) {
+            AlertAndDragHelper.buildSpeechText(
+                occurrence = selectedOcc,
+                timeFormat = state.persisted.timeDisplayFormat,
+                isAlarmTrigger = false
+            )
+        }
         OccurrenceDetailAndExceptionDialog(
             occurrence = selectedOcc,
             underlyingTask = rawTask,
             canEdit = state.permissions.canEditSchedule,
             timeFormat = state.persisted.timeDisplayFormat,
-            onDismiss = { activeOccurrence = null },
+            ttsUiState = ttsUiState,
+            onDismiss = {
+                ChineseTtsSpeaker.stopAndResetNotice()
+                activeOccurrence = null
+            },
             onSpeakOccurrence = {
-                val speech = AlertAndDragHelper.buildSpeechText(selectedOcc, isAlarmTrigger = false)
-                ChineseTtsSpeaker.speak(context, speech)
+                ChineseTtsSpeaker.speak(context, speechText)
+            },
+            onStopSpeaking = {
+                ChineseTtsSpeaker.stop()
+            },
+            onRaiseVolumeAndSpeak = {
+                ChineseTtsSpeaker.raiseMediaVolumeAndSpeak(context, speechText)
+            },
+            onInstallTtsData = {
+                ChineseTtsSpeaker.openInstallTtsData(context)
+            },
+            onOpenTtsSettings = {
+                ChineseTtsSpeaker.openSystemTtsSettings(context)
             },
             onSkipSingleOccurrence = { notes ->
                 controller.saveSingleOccurrenceException(

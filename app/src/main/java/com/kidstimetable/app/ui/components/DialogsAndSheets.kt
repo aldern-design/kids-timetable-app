@@ -47,6 +47,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kidstimetable.app.alerts.TtsUiState
 import com.kidstimetable.app.domain.TimeFormatter
 import com.kidstimetable.app.model.ChildProfile
 import com.kidstimetable.app.model.DayTimeSlot
@@ -1034,8 +1035,13 @@ fun OccurrenceDetailAndExceptionDialog(
     underlyingTask: ScheduleTask?,
     canEdit: Boolean,
     timeFormat: TimeDisplayFormat,
+    ttsUiState: TtsUiState = TtsUiState.Idle,
     onDismiss: () -> Unit,
     onSpeakOccurrence: () -> Unit = {},
+    onStopSpeaking: () -> Unit = {},
+    onRaiseVolumeAndSpeak: () -> Unit = {},
+    onInstallTtsData: () -> Unit = {},
+    onOpenTtsSettings: () -> Unit = {},
     onSkipSingleOccurrence: (notes: String) -> String?,
     onOverrideSingleOccurrence: (start: String, end: String, responsible: String, notes: String) -> String?,
     onRestoreDefaultOccurrence: () -> String?,
@@ -1051,6 +1057,7 @@ fun OccurrenceDetailAndExceptionDialog(
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     val childColor = parseHexColor(occurrence.childColorHex)
+    val isTtsActive = ttsUiState is TtsUiState.Initializing || ttsUiState is TtsUiState.Speaking
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1147,10 +1154,16 @@ fun OccurrenceDetailAndExceptionDialog(
 
                     if (!canEdit) {
                         OutlinedButton(
-                            onClick = onSpeakOccurrence,
+                            onClick = { if (isTtsActive) onStopSpeaking() else onSpeakOccurrence() },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("🔊 朗读日程与备注")
+                            Text(
+                                when (ttsUiState) {
+                                    is TtsUiState.Initializing -> "⏳ 正在准备语音（点此停止）"
+                                    is TtsUiState.Speaking -> "⏹ 停止朗读"
+                                    else -> "🔊 朗读日程与备注"
+                                }
+                            )
                         }
                     } else {
                         Row(
@@ -1168,10 +1181,10 @@ fun OccurrenceDetailAndExceptionDialog(
                             }
 
                             OutlinedButton(
-                                onClick = onSpeakOccurrence,
+                                onClick = { if (isTtsActive) onStopSpeaking() else onSpeakOccurrence() },
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text("🔊 朗读")
+                                Text(if (isTtsActive) "⏹ 停止" else "🔊 朗读")
                             }
 
                             Box(modifier = Modifier.weight(1f)) {
@@ -1223,6 +1236,13 @@ fun OccurrenceDetailAndExceptionDialog(
                             }
                         }
                     }
+
+                    TtsInlineFeedbackBanner(
+                        ttsUiState = ttsUiState,
+                        onRaiseVolumeAndSpeak = onRaiseVolumeAndSpeak,
+                        onInstallTtsData = onInstallTtsData,
+                        onOpenTtsSettings = onOpenTtsSettings
+                    )
                 } else {
                     Text(
                         text = "仅修改本次（不影响其他孩子与后续重复）",
@@ -1297,6 +1317,124 @@ fun OccurrenceDetailAndExceptionDialog(
             }
         }
     )
+}
+
+@Composable
+private fun TtsInlineFeedbackBanner(
+    ttsUiState: TtsUiState,
+    onRaiseVolumeAndSpeak: () -> Unit,
+    onInstallTtsData: () -> Unit,
+    onOpenTtsSettings: () -> Unit
+) {
+    when (ttsUiState) {
+        TtsUiState.Idle -> Unit
+        is TtsUiState.Initializing -> {
+            val engineNote = if (ttsUiState.engineLabel.isNotBlank()) "（${ttsUiState.engineLabel}）" else ""
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text(
+                    text = "⏳ 正在准备中文语音$engineNote…",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                )
+            }
+        }
+        is TtsUiState.Speaking -> {
+            val engineNote = if (ttsUiState.engineLabel.isNotBlank()) "（${ttsUiState.engineLabel}）" else ""
+            Surface(
+                color = Color(0xFFDCFCE7),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text(
+                    text = "🔊 正在朗读日程与备注$engineNote…",
+                    fontSize = 12.sp,
+                    color = Color(0xFF166534),
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                )
+            }
+        }
+        is TtsUiState.MutedVolume -> {
+            Surface(
+                color = Color(0xFFFEF3C7),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "当前手机媒体音量为 0，听不到朗读声音",
+                        fontSize = 13.sp,
+                        color = Color(0xFF92400E),
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Button(
+                        onClick = onRaiseVolumeAndSpeak,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("调高音量并朗读")
+                    }
+                }
+            }
+        }
+        is TtsUiState.Unavailable -> {
+            val triedSummary = if (ttsUiState.triedEngines.isEmpty()) {
+                "未发现可用引擎"
+            } else {
+                ttsUiState.triedEngines.joinToString("、")
+            }
+            Surface(
+                color = Color(0xFFFFF7ED),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "本机尚未启用中文语音包（已检测：$triedSummary）",
+                        fontSize = 13.sp,
+                        color = Color(0xFF9A3412),
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "${ttsUiState.reason}。请安装中文语音包，或在系统语音设置中启用 Google / 讯飞 / 品牌自带语音引擎后再试。",
+                        fontSize = 12.sp,
+                        color = Color(0xFF7C2D12)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onInstallTtsData,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("安装中文语音包", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenTtsSettings,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("系统语音设置", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

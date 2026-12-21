@@ -9,9 +9,15 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.RingtoneManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import androidx.core.app.NotificationCompat
@@ -23,21 +29,169 @@ import com.kidstimetable.app.domain.PlannedAlarm
 import com.kidstimetable.app.model.FamilySnapshot
 import com.kidstimetable.app.model.PersistedAppState
 import com.kidstimetable.app.model.SyncBackendMode
+import com.kidstimetable.app.model.TimeDisplayFormat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.time.LocalDateTime
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
+
+sealed interface TtsUiState {
+    data object Idle : TtsUiState
+    data class Initializing(val engineLabel: String = "") : TtsUiState
+    data class Speaking(val engineLabel: String = "") : TtsUiState
+    data class MutedVolume(val pendingText: String) : TtsUiState
+    data class Unavailable(
+        val reason: String,
+        val triedEngines: List<String> = emptyList()
+    ) : TtsUiState
+}
 
 object ChineseTtsSpeaker {
+    private data class ReadyEngine(
+        val tts: TextToSpeech,
+        val packageName: String?,
+        val label: String,
+        val locale: Locale,
+        val useNetworkSynthesis: Boolean
+    )
+
+    private data class LocaleSelection(
+        val locale: Locale,
+        val useNetworkSynthesis: Boolean
+    )
+
+    private val chineseLocaleCandidates: List<Locale> = listOf(
+        Locale.SIMPLIFIED_CHINESE,
+        Locale.forLanguageTag("cmn-Hans-CN"),
+        Locale.forLanguageTag("zh-Hans-CN"),
+        Locale.forLanguageTag("zh-SG"),
+        Locale.forLanguageTag("zh-HK"),
+        Locale.TAIWAN,
+        Locale.CHINESE
+    )
+
+    private const val INIT_TIMEOUT_MS = 3_500L
+    private const val START_TIMEOUT_MS = 3_000L
+
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var ttsEngine: TextToSpeech? = null
-    private var isEngineReady = false
-    private var pendingUtterance: Pair<String, ((Boolean) -> Unit)?>? = null
+    private val _uiState = MutableStateFlow<TtsUiState>(TtsUiState.Idle)
+    val uiState: StateFlow<TtsUiState> = _uiState.asStateFlow()
+
+    private var activeEngine: ReadyEngine? = null
+    private var initializingTts: TextToSpeech? = null
+    private var warmingTts: TextToSpeech? = null
+    private var requestGeneration: Long = 0L
+    private var activeCompletion: ((Boolean) -> Unit)? = null
+    private var activeFocusCleanup: (() -> Unit)? = null
+
+    /**
+     * 应用启动时后台静默预热中文语音引擎，消除首次点击朗读的冷启动延迟。
+     */
+    fun warmUp(context: Context) {
+        val appContext = context.applicationContext
+        mainHandler.post {
+            if (activeEngine != null || initializingTts != null || warmingTts != null) {
+                return@post
+            }
+            val labelMap = discoverInstalledEngineLabels(appContext)
+            val candidates = AlertAndDragHelper.orderTtsEngineCandidates(
+                defaultEnginePackage = null,
+                installedPackages = labelMap.keys
+            ).toMutableList()
+            warmUpCandidateAt(appContext, candidates, 0, labelMap, mutableSetOf())
+        }
+    }
+
+    private fun warmUpCandidateAt(
+        appContext: Context,
+        candidates: MutableList<String?>,
+        index: Int,
+        labelMap: MutableMap<String, String>,
+        seenPackages: MutableSet<String>
+    ) {
+        if (activeEngine != null || initializingTts != null || index >= candidates.size) {
+            warmingTts = null
+            return
+        }
+        val candidatePkg = candidates[index]
+        if (candidatePkg != null && !seenPackages.add(candidatePkg)) {
+            warmUpCandidateAt(appContext, candidates, index + 1, labelMap, seenPackages)
+            return
+        }
+
+        val settled = AtomicBoolean(false)
+        var holder: TextToSpeech? = null
+        val timeoutRunnable = Runnable {
+            if (settled.compareAndSet(false, true)) {
+                runCatching { holder?.shutdown() }
+                if (warmingTts === holder) warmingTts = null
+                warmUpCandidateAt(appContext, candidates, index + 1, labelMap, seenPackages)
+            }
+        }
+        mainHandler.postDelayed(timeoutRunnable, INIT_TIMEOUT_MS)
+
+        val listener = TextToSpeech.OnInitListener { status ->
+            mainHandler.post {
+                if (!settled.compareAndSet(false, true)) return@post
+                mainHandler.removeCallbacks(timeoutRunnable)
+                val tts = holder ?: return@post
+                if (warmingTts === tts) warmingTts = null
+
+                // 若用户已主动发起朗读请求，则放弃后台预热实例以免抢占连接
+                if (activeEngine != null || initializingTts != null) {
+                    runCatching { tts.shutdown() }
+                    return@post
+                }
+
+                if (status == TextToSpeech.SUCCESS) {
+                    mergeDiscoveredEngines(tts, candidates, labelMap)
+                    val resolvedPkg = candidatePkg ?: runCatching { tts.defaultEngine }.getOrNull()
+                    if (!resolvedPkg.isNullOrBlank()) {
+                        seenPackages.add(resolvedPkg)
+                    }
+                    val localeSel = negotiateChineseLocale(tts)
+                    if (localeSel != null) {
+                        val label = resolveEngineLabel(resolvedPkg, labelMap)
+                        activeEngine = ReadyEngine(
+                            tts = tts,
+                            packageName = resolvedPkg,
+                            label = label,
+                            locale = localeSel.locale,
+                            useNetworkSynthesis = localeSel.useNetworkSynthesis
+                        )
+                        return@post
+                    }
+                }
+                runCatching { tts.shutdown() }
+                warmUpCandidateAt(appContext, candidates, index + 1, labelMap, seenPackages)
+            }
+        }
+
+        holder = runCatching {
+            if (candidatePkg == null) TextToSpeech(appContext, listener)
+            else TextToSpeech(appContext, listener, candidatePkg)
+        }.getOrNull()
+
+        if (holder == null) {
+            if (settled.compareAndSet(false, true)) {
+                mainHandler.removeCallbacks(timeoutRunnable)
+                warmUpCandidateAt(appContext, candidates, index + 1, labelMap, seenPackages)
+            }
+        } else {
+            warmingTts = holder
+        }
+    }
 
     fun speak(
         context: Context,
         text: String,
+        useAlarmStream: Boolean = false,
+        bypassMuteCheck: Boolean = false,
         onComplete: ((Boolean) -> Unit)? = null
     ) {
         val clean = text.trim()
@@ -47,91 +201,565 @@ object ChineseTtsSpeaker {
         }
         val appContext = context.applicationContext
         mainHandler.post {
-            val engine = ttsEngine
-            if (engine != null && isEngineReady) {
-                dispatchSpeak(engine, clean, onComplete)
-                return@post
-            }
-            pendingUtterance = clean to onComplete
-            if (ttsEngine == null) {
-                ttsEngine = TextToSpeech(appContext) { status ->
-                    mainHandler.post {
-                        val initialized = ttsEngine
-                        if (status == TextToSpeech.SUCCESS && initialized != null) {
-                            configureChineseLocale(initialized)
-                            isEngineReady = true
-                            val pending = pendingUtterance
-                            pendingUtterance = null
-                            if (pending != null) {
-                                dispatchSpeak(initialized, pending.first, pending.second)
-                            }
-                        } else {
-                            isEngineReady = false
-                            ttsEngine = null
-                            val pending = pendingUtterance
-                            pendingUtterance = null
-                            pending?.second?.invoke(false)
-                        }
-                    }
+            // 手动点击朗读时先检测媒体音量是否为 0，避免“看似已播报但手机静音听不见”
+            if (!useAlarmStream && !bypassMuteCheck) {
+                val audioManager = appContext.getSystemService(AudioManager::class.java)
+                val mediaVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 1
+                if (mediaVol <= 0) {
+                    cancelActiveSpeechInternal(notifyFailure = true)
+                    _uiState.value = TtsUiState.MutedVolume(pendingText = clean)
+                    onComplete?.invoke(false)
+                    return@post
                 }
+            }
+
+            cancelActiveSpeechInternal(notifyFailure = true)
+            runCatching { warmingTts?.shutdown() }
+            warmingTts = null
+
+            val gen = ++requestGeneration
+            activeCompletion = onComplete
+
+            val labelMap = discoverInstalledEngineLabels(appContext)
+            val cached = activeEngine
+            if (cached != null) {
+                attemptSpeakOnReadyEngine(
+                    appContext = appContext,
+                    gen = gen,
+                    ready = cached,
+                    text = clean,
+                    useAlarmStream = useAlarmStream,
+                    onEngineFailed = {
+                        if (activeEngine?.tts === cached.tts) {
+                            activeEngine = null
+                        }
+                        runCatching { cached.tts.stop(); cached.tts.shutdown() }
+                        val candidates = AlertAndDragHelper.orderTtsEngineCandidates(
+                            defaultEnginePackage = null,
+                            installedPackages = labelMap.keys
+                        ).toMutableList()
+                        val seen = mutableSetOf<String>()
+                        val triedLabels = mutableListOf<String>()
+                        if (!cached.packageName.isNullOrBlank()) {
+                            seen.add(cached.packageName)
+                        }
+                        if (cached.label.isNotBlank()) {
+                            triedLabels.add(cached.label)
+                        }
+                        trySpeakAcrossCandidates(
+                            appContext = appContext,
+                            gen = gen,
+                            candidates = candidates,
+                            index = 0,
+                            labelMap = labelMap,
+                            seenPackages = seen,
+                            triedLabels = triedLabels,
+                            text = clean,
+                            useAlarmStream = useAlarmStream
+                        )
+                    }
+                )
+            } else {
+                val candidates = AlertAndDragHelper.orderTtsEngineCandidates(
+                    defaultEnginePackage = null,
+                    installedPackages = labelMap.keys
+                ).toMutableList()
+                trySpeakAcrossCandidates(
+                    appContext = appContext,
+                    gen = gen,
+                    candidates = candidates,
+                    index = 0,
+                    labelMap = labelMap,
+                    seenPackages = mutableSetOf(),
+                    triedLabels = mutableListOf(),
+                    text = clean,
+                    useAlarmStream = useAlarmStream
+                )
+            }
+        }
+    }
+
+    /**
+     * 一键将媒体音量调高至约 45% 并立即重播刚才点击的日程内容。
+     */
+    fun raiseMediaVolumeAndSpeak(context: Context, fallbackText: String = "") {
+        val appContext = context.applicationContext
+        mainHandler.post {
+            val audioManager = appContext.getSystemService(AudioManager::class.java)
+            if (audioManager != null) {
+                val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                val targetVol = (maxVol * 0.45f).roundToInt().coerceIn(1, maxVol)
+                runCatching {
+                    audioManager.setStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        targetVol,
+                        AudioManager.FLAG_SHOW_UI
+                    )
+                }
+            }
+            val textToSpeak = (uiState.value as? TtsUiState.MutedVolume)?.pendingText
+                ?.takeIf { it.isNotBlank() }
+                ?: fallbackText
+            if (textToSpeak.isNotBlank()) {
+                speak(
+                    context = appContext,
+                    text = textToSpeak,
+                    useAlarmStream = false,
+                    bypassMuteCheck = true
+                )
+            } else {
+                _uiState.value = TtsUiState.Idle
             }
         }
     }
 
     fun stop() {
         mainHandler.post {
-            runCatching { ttsEngine?.stop() }
+            cancelActiveSpeechInternal(notifyFailure = true)
+            _uiState.value = TtsUiState.Idle
         }
     }
 
-    private fun configureChineseLocale(engine: TextToSpeech) {
-        val candidates = listOf(Locale.SIMPLIFIED_CHINESE, Locale.CHINESE, Locale.TAIWAN)
-        for (loc in candidates) {
-            val result = engine.setLanguage(loc)
-            if (result != TextToSpeech.LANG_MISSING_DATA && result != TextToSpeech.LANG_NOT_SUPPORTED) {
-                break
+    fun stopAndResetNotice() {
+        mainHandler.post {
+            cancelActiveSpeechInternal(notifyFailure = true)
+            _uiState.value = TtsUiState.Idle
+        }
+    }
+
+    fun openInstallTtsData(context: Context) {
+        val installIntent = Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val launched = runCatching {
+            context.startActivity(installIntent)
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            openSystemTtsSettings(context)
+        }
+    }
+
+    fun openSystemTtsSettings(context: Context) {
+        val intents = listOf(
+            Intent("com.android.settings.TTS_SETTINGS"),
+            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS)
+        )
+        for (candidate in intents) {
+            candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val ok = runCatching {
+                context.startActivity(candidate)
+                true
+            }.getOrDefault(false)
+            if (ok) break
+        }
+    }
+
+    private fun cancelActiveSpeechInternal(notifyFailure: Boolean) {
+        requestGeneration++
+        abandonActiveAudioFocus()
+        runCatching { initializingTts?.shutdown() }
+        initializingTts = null
+        runCatching { activeEngine?.tts?.stop() }
+        val cb = activeCompletion
+        activeCompletion = null
+        if (notifyFailure) {
+            cb?.invoke(false)
+        }
+    }
+
+    private fun trySpeakAcrossCandidates(
+        appContext: Context,
+        gen: Long,
+        candidates: MutableList<String?>,
+        index: Int,
+        labelMap: MutableMap<String, String>,
+        seenPackages: MutableSet<String>,
+        triedLabels: MutableList<String>,
+        text: String,
+        useAlarmStream: Boolean
+    ) {
+        if (gen != requestGeneration) return
+
+        if (index >= candidates.size) {
+            val distinctLabels = triedLabels.distinct()
+            val reason = if (distinctLabels.isEmpty()) {
+                "本机未安装可用的文字转语音（TTS）服务"
+            } else {
+                "本机语音引擎尚未安装或启用中文语音包"
+            }
+            _uiState.value = TtsUiState.Unavailable(
+                reason = reason,
+                triedEngines = distinctLabels
+            )
+            finishActiveRequest(gen, false)
+            return
+        }
+
+        val candidatePkg = candidates[index]
+        if (candidatePkg != null && !seenPackages.add(candidatePkg)) {
+            trySpeakAcrossCandidates(
+                appContext, gen, candidates, index + 1, labelMap, seenPackages, triedLabels, text, useAlarmStream
+            )
+            return
+        }
+
+        val previewLabel = resolveEngineLabel(candidatePkg, labelMap)
+        _uiState.value = TtsUiState.Initializing(previewLabel)
+
+        val initSettled = AtomicBoolean(false)
+        var holder: TextToSpeech? = null
+
+        val initWatchdog = Runnable {
+            if (initSettled.compareAndSet(false, true)) {
+                runCatching { holder?.shutdown() }
+                if (initializingTts === holder) initializingTts = null
+                if (gen == requestGeneration) {
+                    if (previewLabel.isNotBlank()) triedLabels.add(previewLabel)
+                    trySpeakAcrossCandidates(
+                        appContext, gen, candidates, index + 1, labelMap, seenPackages, triedLabels, text, useAlarmStream
+                    )
+                }
             }
         }
+        mainHandler.postDelayed(initWatchdog, INIT_TIMEOUT_MS)
+
+        val initListener = TextToSpeech.OnInitListener { status ->
+            mainHandler.post {
+                if (!initSettled.compareAndSet(false, true)) return@post
+                mainHandler.removeCallbacks(initWatchdog)
+                val tts = holder ?: return@post
+                if (initializingTts === tts) initializingTts = null
+
+                if (gen != requestGeneration) {
+                    runCatching { tts.shutdown() }
+                    return@post
+                }
+
+                if (status != TextToSpeech.SUCCESS) {
+                    if (previewLabel.isNotBlank()) triedLabels.add(previewLabel)
+                    runCatching { tts.shutdown() }
+                    trySpeakAcrossCandidates(
+                        appContext, gen, candidates, index + 1, labelMap, seenPackages, triedLabels, text, useAlarmStream
+                    )
+                    return@post
+                }
+
+                mergeDiscoveredEngines(tts, candidates, labelMap)
+                val resolvedPkg = candidatePkg ?: runCatching { tts.defaultEngine }.getOrNull()
+                if (!resolvedPkg.isNullOrBlank()) {
+                    seenPackages.add(resolvedPkg)
+                }
+                val resolvedLabel = resolveEngineLabel(resolvedPkg, labelMap)
+                if (resolvedLabel.isNotBlank()) {
+                    triedLabels.add(resolvedLabel)
+                }
+
+                val localeSel = negotiateChineseLocale(tts)
+                if (localeSel == null) {
+                    runCatching { tts.shutdown() }
+                    trySpeakAcrossCandidates(
+                        appContext, gen, candidates, index + 1, labelMap, seenPackages, triedLabels, text, useAlarmStream
+                    )
+                    return@post
+                }
+
+                val ready = ReadyEngine(
+                    tts = tts,
+                    packageName = resolvedPkg,
+                    label = resolvedLabel,
+                    locale = localeSel.locale,
+                    useNetworkSynthesis = localeSel.useNetworkSynthesis
+                )
+                attemptSpeakOnReadyEngine(
+                    appContext = appContext,
+                    gen = gen,
+                    ready = ready,
+                    text = text,
+                    useAlarmStream = useAlarmStream,
+                    onEngineFailed = {
+                        if (activeEngine?.tts === ready.tts) {
+                            activeEngine = null
+                        }
+                        runCatching { ready.tts.stop(); ready.tts.shutdown() }
+                        trySpeakAcrossCandidates(
+                            appContext, gen, candidates, index + 1, labelMap, seenPackages, triedLabels, text, useAlarmStream
+                        )
+                    }
+                )
+            }
+        }
+
+        holder = runCatching {
+            if (candidatePkg == null) TextToSpeech(appContext, initListener)
+            else TextToSpeech(appContext, initListener, candidatePkg)
+        }.getOrNull()
+
+        if (holder == null) {
+            if (initSettled.compareAndSet(false, true)) {
+                mainHandler.removeCallbacks(initWatchdog)
+                trySpeakAcrossCandidates(
+                    appContext, gen, candidates, index + 1, labelMap, seenPackages, triedLabels, text, useAlarmStream
+                )
+            }
+        } else {
+            initializingTts = holder
+        }
     }
 
-    private fun dispatchSpeak(
-        engine: TextToSpeech,
+    private fun attemptSpeakOnReadyEngine(
+        appContext: Context,
+        gen: Long,
+        ready: ReadyEngine,
         text: String,
-        onComplete: ((Boolean) -> Unit)?
+        useAlarmStream: Boolean,
+        onEngineFailed: () -> Unit
     ) {
+        if (gen != requestGeneration) return
+
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(if (useAlarmStream) AudioAttributes.USAGE_ALARM else AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+
+        runCatching {
+            ready.tts.setAudioAttributes(audioAttrs)
+            ready.tts.setLanguage(ready.locale)
+            ready.tts.setSpeechRate(1.0f)
+            ready.tts.setPitch(1.0f)
+        }
+
+        requestTransientSpeechFocus(appContext, audioAttrs)
+
         val utteranceId = "kids_tt_${UUID.randomUUID()}"
-        val finished = AtomicBoolean(false)
-        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(id: String?) = Unit
+        val params = Bundle().apply {
+            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+            putInt(
+                TextToSpeech.Engine.KEY_PARAM_STREAM,
+                if (useAlarmStream) AudioManager.STREAM_ALARM else AudioManager.STREAM_MUSIC
+            )
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+            if (ready.useNetworkSynthesis) {
+                putString(TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS, "true")
+            }
+        }
+
+        val settled = AtomicBoolean(false)
+        val startWatchdog = Runnable {
+            if (settled.compareAndSet(false, true)) {
+                abandonActiveAudioFocus()
+                if (gen == requestGeneration) {
+                    onEngineFailed()
+                }
+            }
+        }
+        mainHandler.postDelayed(startWatchdog, START_TIMEOUT_MS)
+
+        _uiState.value = TtsUiState.Initializing(ready.label)
+
+        ready.tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(id: String?) {
+                if (id != utteranceId) return
+                mainHandler.post {
+                    mainHandler.removeCallbacks(startWatchdog)
+                    if (gen == requestGeneration && !settled.get()) {
+                        activeEngine = ready
+                        _uiState.value = TtsUiState.Speaking(ready.label)
+                    }
+                }
+            }
 
             override fun onDone(id: String?) {
-                if (id == utteranceId && finished.compareAndSet(false, true)) {
-                    onComplete?.invoke(true)
+                if (id != utteranceId) return
+                mainHandler.post {
+                    mainHandler.removeCallbacks(startWatchdog)
+                    if (settled.compareAndSet(false, true)) {
+                        abandonActiveAudioFocus()
+                        if (gen == requestGeneration) {
+                            activeEngine = ready
+                            _uiState.value = TtsUiState.Idle
+                            finishActiveRequest(gen, true)
+                        }
+                    }
                 }
             }
 
             @Deprecated("Deprecated in Java")
             override fun onError(id: String?) {
-                if (id == utteranceId && finished.compareAndSet(false, true)) {
-                    onComplete?.invoke(false)
-                }
+                handleUtteranceFailure(id)
             }
 
             override fun onError(id: String?, errorCode: Int) {
-                if (id == utteranceId && finished.compareAndSet(false, true)) {
-                    onComplete?.invoke(false)
-                }
+                handleUtteranceFailure(id)
             }
 
             override fun onStop(id: String?, interrupted: Boolean) {
-                if (id == utteranceId && finished.compareAndSet(false, true)) {
-                    onComplete?.invoke(false)
+                if (id != utteranceId) return
+                mainHandler.post {
+                    mainHandler.removeCallbacks(startWatchdog)
+                    if (settled.compareAndSet(false, true)) {
+                        abandonActiveAudioFocus()
+                        if (gen == requestGeneration) {
+                            _uiState.value = TtsUiState.Idle
+                            finishActiveRequest(gen, false)
+                        }
+                    }
+                }
+            }
+
+            private fun handleUtteranceFailure(id: String?) {
+                if (id != utteranceId) return
+                mainHandler.post {
+                    mainHandler.removeCallbacks(startWatchdog)
+                    if (settled.compareAndSet(false, true)) {
+                        abandonActiveAudioFocus()
+                        if (gen == requestGeneration) {
+                            onEngineFailed()
+                        }
+                    }
                 }
             }
         })
-        val code = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-        if (code == TextToSpeech.ERROR && finished.compareAndSet(false, true)) {
-            onComplete?.invoke(false)
+
+        val code = runCatching {
+            ready.tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+        }.getOrDefault(TextToSpeech.ERROR)
+
+        if (code == TextToSpeech.ERROR && settled.compareAndSet(false, true)) {
+            mainHandler.removeCallbacks(startWatchdog)
+            abandonActiveAudioFocus()
+            if (gen == requestGeneration) {
+                onEngineFailed()
+            }
+        }
+    }
+
+    private fun finishActiveRequest(gen: Long, success: Boolean) {
+        if (gen != requestGeneration) return
+        val cb = activeCompletion
+        activeCompletion = null
+        cb?.invoke(success)
+    }
+
+    private fun requestTransientSpeechFocus(context: Context, audioAttrs: AudioAttributes) {
+        abandonActiveAudioFocus()
+        val audioManager = context.getSystemService(AudioManager::class.java) ?: return
+        val focusReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(audioAttrs)
+            .setAcceptsDelayedFocusGain(false)
+            .setOnAudioFocusChangeListener { }
+            .build()
+        runCatching { audioManager.requestAudioFocus(focusReq) }
+        activeFocusCleanup = {
+            runCatching { audioManager.abandonAudioFocusRequest(focusReq) }
+        }
+    }
+
+    private fun abandonActiveAudioFocus() {
+        val cleanup = activeFocusCleanup
+        activeFocusCleanup = null
+        cleanup?.invoke()
+    }
+
+    private fun negotiateChineseLocale(tts: TextToSpeech): LocaleSelection? {
+        // 第一轮：优先选择已安装本地离线中文语音数据的 Locale
+        for (loc in chineseLocaleCandidates) {
+            val avail = runCatching { tts.isLanguageAvailable(loc) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+            if (avail >= TextToSpeech.LANG_AVAILABLE) {
+                val setRes = runCatching { tts.setLanguage(loc) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+                if (setRes >= TextToSpeech.LANG_AVAILABLE) {
+                    @Suppress("DEPRECATION")
+                    val features = runCatching { tts.getFeatures(loc) }.getOrNull().orEmpty()
+                    val notInstalled = features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
+                    if (!notInstalled) {
+                        return LocaleSelection(loc, useNetworkSynthesis = false)
+                    }
+                }
+            }
+        }
+
+        // 第二轮：若本地语音包尚未下载完，尝试支持在线网络合成或声明可用的中文 Locale
+        for (loc in chineseLocaleCandidates) {
+            val setRes = runCatching { tts.setLanguage(loc) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+            if (setRes == TextToSpeech.LANG_NOT_SUPPORTED) continue
+            @Suppress("DEPRECATION")
+            val features = runCatching { tts.getFeatures(loc) }.getOrNull().orEmpty()
+            val hasNetwork = features.contains(TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS)
+            if (hasNetwork) {
+                return LocaleSelection(loc, useNetworkSynthesis = true)
+            }
+            if (setRes >= TextToSpeech.LANG_AVAILABLE) {
+                return LocaleSelection(loc, useNetworkSynthesis = false)
+            }
+        }
+        return null
+    }
+
+    private fun discoverInstalledEngineLabels(context: Context): MutableMap<String, String> {
+        val pm = context.packageManager
+        val serviceIntent = Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE)
+        val services = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentServices(serviceIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentServices(serviceIntent, 0)
+            }
+        }.getOrDefault(emptyList())
+
+        val map = linkedMapOf<String, String>()
+        for (ri in services) {
+            val pkg = ri.serviceInfo?.packageName?.trim().orEmpty()
+            if (pkg.isEmpty()) continue
+            val label = runCatching { ri.loadLabel(pm).toString().trim() }.getOrDefault("")
+            map[pkg] = label.ifEmpty { friendlyEngineName(pkg) }
+        }
+        return map
+    }
+
+    private fun mergeDiscoveredEngines(
+        tts: TextToSpeech,
+        candidates: MutableList<String?>,
+        labelMap: MutableMap<String, String>
+    ) {
+        val runtimeEngines = runCatching { tts.engines }.getOrNull().orEmpty()
+        for (info in runtimeEngines) {
+            val pkg = info.name?.trim().orEmpty()
+            if (pkg.isEmpty()) continue
+            if (!labelMap.containsKey(pkg)) {
+                labelMap[pkg] = info.label?.trim().orEmpty().ifEmpty { friendlyEngineName(pkg) }
+            }
+        }
+        val reordered = AlertAndDragHelper.orderTtsEngineCandidates(
+            defaultEnginePackage = null,
+            installedPackages = labelMap.keys
+        )
+        for (pkg in reordered) {
+            if (pkg != null && pkg !in candidates) {
+                candidates.add(pkg)
+            }
+        }
+    }
+
+    private fun resolveEngineLabel(packageName: String?, labelMap: Map<String, String>): String {
+        if (packageName.isNullOrBlank()) return "系统默认语音"
+        return labelMap[packageName]?.takeIf { it.isNotBlank() } ?: friendlyEngineName(packageName)
+    }
+
+    private fun friendlyEngineName(packageName: String): String {
+        val lower = packageName.lowercase(Locale.ROOT)
+        return when {
+            "google" in lower -> "Google 语音服务"
+            "iflytek" in lower -> "讯飞语音引擎"
+            "xiaomi" in lower || "miui" in lower -> "小米系统语音"
+            "huawei" in lower || "hihonor" in lower -> "华为/荣耀语音"
+            "oppo" in lower || "coloros" in lower || "heytap" in lower -> "OPPO 系统语音"
+            "vivo" in lower -> "vivo 系统语音"
+            "samsung" in lower -> "三星 TTS"
+            "baidu" in lower -> "百度语音"
+            "multitts" in lower -> "MultiTTS"
+            else -> packageName.substringAfterLast('.')
         }
     }
 }
@@ -194,6 +822,7 @@ object AlarmScheduler {
                 appCtx,
                 code,
                 null,
+                persisted.timeDisplayFormat,
                 PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
             )
             if (existingPi != null) {
@@ -219,6 +848,7 @@ object AlarmScheduler {
                 appCtx,
                 planned.requestCode,
                 planned,
+                persisted.timeDisplayFormat,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             ) ?: continue
             scheduleAlarmSafely(alarmManager, planned.triggerEpochMillis, pi)
@@ -239,6 +869,7 @@ object AlarmScheduler {
         context: Context,
         requestCode: Int,
         planned: PlannedAlarm?,
+        timeFormat: TimeDisplayFormat,
         flags: Int
     ): PendingIntent? {
         val intent = Intent(context, TaskAlertReceiver::class.java).apply {
@@ -255,7 +886,11 @@ object AlarmScheduler {
                 putExtra(EXTRA_VOICE_ENABLED, occ.voiceReadoutEnabled)
                 putExtra(
                     EXTRA_SPEECH_TEXT,
-                    AlertAndDragHelper.buildSpeechText(occ, isAlarmTrigger = true)
+                    AlertAndDragHelper.buildSpeechText(
+                        occurrence = occ,
+                        timeFormat = timeFormat,
+                        isAlarmTrigger = true
+                    )
                 )
                 putExtra(EXTRA_NOTIFICATION_ID, requestCode)
             }
@@ -340,13 +975,60 @@ class TaskAlertReceiver : BroadcastReceiver() {
                     runCatching { pendingResult.finish() }
                 }
             }
-            mainHandler.postDelayed(safetyRelease, 8_500L)
-            ChineseTtsSpeaker.speak(context, speechText) {
-                mainHandler.removeCallbacks(safetyRelease)
-                if (finished.compareAndSet(false, true)) {
-                    runCatching { pendingResult.finish() }
+            mainHandler.postDelayed(safetyRelease, 9_200L)
+            ChineseTtsSpeaker.speak(
+                context = context,
+                text = speechText,
+                useAlarmStream = true,
+                bypassMuteCheck = true
+            ) { spokenOk ->
+                if (!spokenOk) {
+                    playFallbackAlarmTone(context, mainHandler) {
+                        mainHandler.removeCallbacks(safetyRelease)
+                        if (finished.compareAndSet(false, true)) {
+                            runCatching { pendingResult.finish() }
+                        }
+                    }
+                } else {
+                    mainHandler.removeCallbacks(safetyRelease)
+                    if (finished.compareAndSet(false, true)) {
+                        runCatching { pendingResult.finish() }
+                    }
                 }
             }
+        }
+    }
+
+    private fun playFallbackAlarmTone(
+        context: Context,
+        mainHandler: Handler,
+        onDone: () -> Unit
+    ) {
+        val played = runCatching {
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            val ringtone = RingtoneManager.getRingtone(context.applicationContext, uri)
+            if (ringtone != null) {
+                ringtone.audioAttributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    ringtone.isLooping = false
+                }
+                ringtone.play()
+                mainHandler.postDelayed({
+                    runCatching { if (ringtone.isPlaying) ringtone.stop() }
+                    onDone()
+                }, 2_200L)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+
+        if (!played) {
+            onDone()
         }
     }
 

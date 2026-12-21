@@ -99,16 +99,89 @@ object AlertAndDragHelper {
         }
     }
 
+    private val chineseCapableEnginePrefixes = listOf(
+        "com.google.android.tts",
+        "com.iflytek.",
+        "com.xiaomi.",
+        "com.miui.",
+        "com.huawei.",
+        "com.hihonor.",
+        "com.oppo.",
+        "com.coloros.",
+        "com.heytap.",
+        "com.vivo.",
+        "com.samsung.SMT",
+        "com.baidu.",
+        "org.nobody.multitts"
+    )
+
+    fun isKnownChineseCapableEngine(packageName: String): Boolean {
+        val clean = packageName.trim()
+        if (clean.isEmpty()) return false
+        return chineseCapableEnginePrefixes.any { prefix ->
+            if (prefix.endsWith(".")) clean.startsWith(prefix, ignoreCase = true)
+            else clean.equals(prefix, ignoreCase = true) || clean.startsWith("$prefix.", ignoreCase = true)
+        }
+    }
+
     /**
-     * 生成简体中文 TTS 朗读文本（覆盖孩子昵称、时间、任务标题、负责人及备注）。
+     * 按中文播报成功率排序本机候选 TTS 引擎：
+     * 1) 系统默认引擎（已知包名时直接使用该包名，未知时先以 `null` 绑定系统默认）
+     * 2) 已安装的常见中文语音引擎（Google、讯飞、小米、华为/荣耀、OPPO/ColorOS、vivo、三星、百度、MultiTTS 等）
+     * 3) 本机其余已安装的 TTS 引擎（去重）
+     */
+    fun orderTtsEngineCandidates(
+        defaultEnginePackage: String?,
+        installedPackages: Collection<String>
+    ): List<String?> {
+        val normalizedInstalled = installedPackages
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        val defaultPkg = defaultEnginePackage?.trim()?.takeIf { it.isNotEmpty() }
+
+        val result = mutableListOf<String?>()
+        val seenPackages = mutableSetOf<String>()
+
+        if (defaultPkg != null) {
+            result.add(defaultPkg)
+            seenPackages.add(defaultPkg)
+        } else {
+            result.add(null)
+        }
+
+        for (prefix in chineseCapableEnginePrefixes) {
+            for (pkg in normalizedInstalled) {
+                val matches = if (prefix.endsWith(".")) {
+                    pkg.startsWith(prefix, ignoreCase = true)
+                } else {
+                    pkg.equals(prefix, ignoreCase = true) || pkg.startsWith("$prefix.", ignoreCase = true)
+                }
+                if (matches && seenPackages.add(pkg)) {
+                    result.add(pkg)
+                }
+            }
+        }
+
+        for (pkg in normalizedInstalled) {
+            if (seenPackages.add(pkg)) {
+                result.add(pkg)
+            }
+        }
+
+        return result
+    }
+
+    /**
+     * 生成简体中文 TTS 朗读文本（覆盖孩子昵称、自然口语时间、任务标题、负责人及备注）。
      */
     fun buildSpeechText(
         occurrence: ExpandedOccurrence,
         timeFormat: TimeDisplayFormat = TimeDisplayFormat.HOUR_24,
         isAlarmTrigger: Boolean = false
     ): String {
-        val startStr = TimeFormatter.formatTime(occurrence.startTime, timeFormat)
-        val endStr = TimeFormatter.formatTime(occurrence.endTime, timeFormat)
+        val startStr = TimeFormatter.formatSpokenTime(occurrence.startTime, timeFormat)
+        val endStr = TimeFormatter.formatSpokenTime(occurrence.endTime, timeFormat)
         return buildList {
             if (isAlarmTrigger) {
                 val lead = occurrence.alertMinutesBefore ?: 0

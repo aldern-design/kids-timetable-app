@@ -553,17 +553,71 @@ class KidsTimetableTest {
         val swimOcc = ScheduleEngine.expandForDate(sample, monday)
             .first { it.title.contains("游泳") && it.childId == LocalDemoSeed.CHILD_LELE_ID }
 
-        // 验证中文语音朗读脚本同时包含孩子昵称、标题、负责人及备注
-        val alarmSpeech = AlertAndDragHelper.buildSpeechText(swimOcc, isAlarmTrigger = true)
+        // 验证中文语音朗读脚本同时包含孩子昵称、自然口语报时、标题、负责人及备注（24h 与 12h）
+        val alarmSpeech = AlertAndDragHelper.buildSpeechText(
+            swimOcc,
+            timeFormat = TimeDisplayFormat.HOUR_24,
+            isAlarmTrigger = true
+        )
         assertTrue(alarmSpeech.contains("乐乐"))
         assertTrue(alarmSpeech.contains("距离开始还有10分钟"))
+        assertTrue(alarmSpeech.contains("16点30分"))
         assertTrue(alarmSpeech.contains("游泳体能训练课"))
         assertTrue(alarmSpeech.contains("爸爸接送"))
         assertTrue(alarmSpeech.contains("备注：带好泳镜、泳帽与干毛巾"))
 
-        val tapSpeech = AlertAndDragHelper.buildSpeechText(swimOcc, isAlarmTrigger = false)
-        assertTrue(tapSpeech.contains("16:30至17:30"))
-        assertTrue(tapSpeech.contains("备注：带好泳镜、泳帽与干毛巾"))
+        val tapSpeech24 = AlertAndDragHelper.buildSpeechText(
+            swimOcc,
+            timeFormat = TimeDisplayFormat.HOUR_24,
+            isAlarmTrigger = false
+        )
+        assertTrue(tapSpeech24.contains("16点30分至17点30分"))
+        assertTrue(tapSpeech24.contains("备注：带好泳镜、泳帽与干毛巾"))
+
+        val tapSpeech12 = AlertAndDragHelper.buildSpeechText(
+            swimOcc.copy(startTime = "08:05", endTime = "16:00"),
+            timeFormat = TimeDisplayFormat.HOUR_12,
+            isAlarmTrigger = false
+        )
+        assertTrue(tapSpeech12.contains("上午8点05分至下午4点整"))
+
+        // 验证多引擎候选排序：先尝试系统默认，再优先排中文语音引擎（讯飞/Google/品牌自带），最后其余引擎并自动去重
+        val orderedWithUnknownDefault = AlertAndDragHelper.orderTtsEngineCandidates(
+            defaultEnginePackage = null,
+            installedPackages = listOf(
+                "com.example.englishonly.tts",
+                "com.xiaomi.mibrain.speech",
+                "com.google.android.tts",
+                "com.iflytek.speechcloud"
+            )
+        )
+        assertEquals(
+            listOf<String?>(
+                null,
+                "com.google.android.tts",
+                "com.iflytek.speechcloud",
+                "com.xiaomi.mibrain.speech",
+                "com.example.englishonly.tts"
+            ),
+            orderedWithUnknownDefault
+        )
+
+        val orderedWithExplicitDefault = AlertAndDragHelper.orderTtsEngineCandidates(
+            defaultEnginePackage = "com.example.englishonly.tts",
+            installedPackages = listOf(
+                "com.example.englishonly.tts",
+                "com.samsung.SMT",
+                "com.google.android.tts"
+            )
+        )
+        assertEquals(
+            listOf<String?>(
+                "com.example.englishonly.tts",
+                "com.google.android.tts",
+                "com.samsung.SMT"
+            ),
+            orderedWithExplicitDefault
+        )
 
         // 验证未来提醒规划：周一 15:00 时，16:30 游泳课（提前 10 分钟 -> 16:20 触发）应排入队列
         val now = LocalDateTime.of(2026, 12, 21, 15, 0)

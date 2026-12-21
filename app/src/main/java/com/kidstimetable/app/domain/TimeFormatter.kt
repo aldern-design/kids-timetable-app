@@ -73,6 +73,34 @@ object TimeFormatter {
         return "${formatTime(startTime, format)} - ${formatTime(endTime, format)}"
     }
 
+    /**
+     * 将 HH:mm 转为适合中文语音引擎自然播报的口语时间（避免英文冒号导致漏读或读成数字串）：
+     * - 24小时制：16:00 -> "16点整"，16:30 -> "16点30分"，08:05 -> "8点05分"
+     * - 12小时制：16:00 -> "下午4点整"，16:30 -> "下午4点30分"，08:05 -> "上午8点05分"
+     */
+    fun formatSpokenTime(hhMm: String, format: TimeDisplayFormat): String {
+        val match = time24Regex.matchEntire(hhMm.trim()) ?: return hhMm
+        val hour24 = match.groupValues[1].toInt()
+        val minute = match.groupValues[2].toInt()
+        val minutePart = when {
+            minute == 0 -> "整"
+            minute < 10 -> "0${minute}分"
+            else -> "${minute}分"
+        }
+        return when (format) {
+            TimeDisplayFormat.HOUR_24 -> "${hour24}点${minutePart}"
+            TimeDisplayFormat.HOUR_12 -> {
+                val period = if (hour24 < 12) "上午" else "下午"
+                val hour12 = when {
+                    hour24 == 0 -> 12
+                    hour24 > 12 -> hour24 - 12
+                    else -> hour24
+                }
+                "${period}${hour12}点${minutePart}"
+            }
+        }
+    }
+
     fun mondayOfWeek(date: LocalDate): LocalDate = date.with(DayOfWeek.MONDAY)
 
     fun weekDates(anchorDate: LocalDate): List<LocalDate> {
