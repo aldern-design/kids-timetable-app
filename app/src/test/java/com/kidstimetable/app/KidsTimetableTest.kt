@@ -1,0 +1,379 @@
+package com.kidstimetable.app
+
+import com.kidstimetable.app.data.JsonCodec
+import com.kidstimetable.app.data.JsonStateStore
+import com.kidstimetable.app.data.LocalDemoSeed
+import com.kidstimetable.app.data.TimetableController
+import com.kidstimetable.app.domain.PinAndPermissionManager
+import com.kidstimetable.app.domain.PinVerifyResult
+import com.kidstimetable.app.domain.ScheduleEngine
+import com.kidstimetable.app.domain.TimeFormatter
+import com.kidstimetable.app.model.AccountRole
+import com.kidstimetable.app.model.ChildProfile
+import com.kidstimetable.app.model.CloudSession
+import com.kidstimetable.app.model.ExceptionType
+import com.kidstimetable.app.model.Family
+import com.kidstimetable.app.model.FamilySnapshot
+import com.kidstimetable.app.model.PersistedAppState
+import com.kidstimetable.app.model.ScheduleTask
+import com.kidstimetable.app.model.ScheduleType
+import com.kidstimetable.app.model.SyncBackendMode
+import com.kidstimetable.app.model.TaskException
+import com.kidstimetable.app.model.TimeDisplayFormat
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.YearMonth
+
+class KidsTimetableTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun weeklyRepeatingAndSingleDateExpansion_acrossDayWeekAndMonth() {
+        val monday = LocalDate.of(2026, 12, 21) // 周一
+        assertEquals(DayOfWeek.MONDAY, monday.dayOfWeek)
+
+        val childA = ChildProfile("c1", "f1", "乐乐", "#2563EB", "KD-000001", 0)
+        val weeklySwim = ScheduleTask(
+            id = "t-swim",
+            familyId = "f1",
+            title = "游泳课",
+            childIds = listOf("c1"),
+            startTime = "16:30",
+            endTime = "17:30",
+            scheduleType = ScheduleType.WEEKLY,
+            daysOfWeek = setOf(1, 3, 5), // 周一、周三、周五
+            startDate = "2026-12-01",
+            endDate = "2026-12-25" // 周五截止，12月28日不再出现
+        )
+        val museumTrip = ScheduleTask(
+            id = "t-museum",
+            familyId = "f1",
+            title = "自然博物馆",
+            childIds = listOf("c1"),
+            startTime = "09:00",
+            endTime = "11:30",
+            scheduleType = ScheduleType.SINGLE_DATE,
+            singleDate = "2026-12-26" // 周六单次
+        )
+
+        val snapshot = FamilySnapshot(
+            family = Family("f1", "测试家庭", "PR-111111"),
+            children = listOf(childA),
+            tasks = listOf(weeklySwim, museumTrip),
+            exceptions = emptyList()
+        )
+
+        // 1) 日视图验证
+        assertEquals(1, ScheduleEngine.expandForDate(snapshot, monday).size)
+        assertEquals(0, ScheduleEngine.expandForDate(snapshot, monday.plusDays(1)).size) // 周二无安排
+
+        // 2) 周视图（周一..周日）验证
+        val weekMap = ScheduleEngine.expandForWeek(snapshot, monday.plusDays(3))
+        assertEquals(7, weekMap.size)
+        assertEquals(1, weekMap["2026-12-21"]?.size) // 周一
+        assertEquals(0, weekMap["2026-12-22"]?.size) // 周二
+        assertEquals(1, weekMap["2026-12-23"]?.size) // 周三
+        assertEquals(1, weekMap["2026-12-25"]?.size) // 周五
+        assertEquals("自然博物馆", weekMap["2026-12-26"]?.single()?.title) // 周六单次
+        assertEquals(0, weekMap["2026-12-27"]?.size) // 周日
+
+        // 3) 月视图与日期边界（12月28日已超 endDate 2026-12-25）验证
+        val monthMap = ScheduleEngine.expandForMonth(snapshot, YearMonth.of(2026, 12))
+        assertTrue(monthMap.containsKey("2026-12-02")) // 12月第一个周三
+        assertEquals(1, monthMap["2026-12-02"]?.size)
+        assertEquals(0, monthMap["2026-12-28"]?.size) // 超过 endDate 不再展开
+    }
+
+    @Test
+    fun multiChildSharedTask_singleChildSkipAndOverride_isolatedFromSiblingsAndFutureWeeks() {
+        val family = Family("fam-1", "三宝之家", "PR-223344")
+        val lele = ChildProfile("c-lele", "fam-1", "乐乐", "#2563EB", "KD-LELE", 0)
+        val duoduo = ChildProfile("c-duoduo", "fam-1", "朵朵", "#DB2777", "KD-DUOD", 1)
+        val guoguo = ChildProfile("c-guoguo", "fam-1", "果果", "#059669", "KD-GUOG", 2)
+
+        val sharedTask = ScheduleTask(
+            id = "task-shared-swim",
+            familyId = "fam-1",
+            title = "羽毛球集训",
+            childIds = listOf(lele.id, duoduo.id, guoguo.id),
+            startTime = "16:30",
+            endTime = "17:30",
+            scheduleType = ScheduleType.WEEKLY,
+            daysOfWeek = setOf(1, 3, 5),
+            responsiblePerson = "爸爸接送",
+            notes = "带球拍与水杯"
+        )
+
+        val wedThisWeek = LocalDate.of(2026, 12, 23)
+        val friThisWeek = LocalDate.of(2026, 12, 25)
+        val wedNextWeek = LocalDate.of(2026, 12, 30)
+
+        val skipLeleOnWed = TaskException(
+            id = "ex-1",
+            familyId = "fam-1",
+            taskId = sharedTask.id,
+            childId = lele.id,
+            exceptionDate = wedThisWeek.toString(),
+            type = ExceptionType.SKIP,
+            overrideNotes = "乐乐校队比赛请假"
+        )
+
+        val overrideDuoduoOnWed = TaskException(
+            id = "ex-2",
+            familyId = "fam-1",
+            taskId = sharedTask.id,
+            childId = duoduo.id,
+            exceptionDate = wedThisWeek.toString(),
+            type = ExceptionType.OVERRIDE,
+            overrideStartTime = "18:00",
+            overrideEndTime = "19:00",
+            overrideResponsiblePerson = "外婆接送",
+            overrideNotes = "调至晚班"
+        )
+
+        val snapshot = FamilySnapshot(
+            family = family,
+            children = listOf(lele, duoduo, guoguo),
+            tasks = listOf(sharedTask),
+            exceptions = listOf(skipLeleOnWed, overrideDuoduoOnWed)
+        )
+
+        // 当周周三：乐乐被跳过，果果维持 16:30 爸爸接送，朵朵变为 18:00 外婆接送（按时间排序果果在前、朵朵在后）
+        val wedOccurrences = ScheduleEngine.expandForDate(snapshot, wedThisWeek)
+        assertEquals(2, wedOccurrences.size)
+
+        val guoguoOcc = wedOccurrences[0]
+        assertEquals(guoguo.id, guoguoOcc.childId)
+        assertEquals("16:30", guoguoOcc.startTime)
+        assertEquals("爸爸接送", guoguoOcc.responsiblePerson)
+        assertFalse(guoguoOcc.isOverridden)
+
+        val duoduoOcc = wedOccurrences[1]
+        assertEquals(duoduo.id, duoduoOcc.childId)
+        assertEquals("18:00", duoduoOcc.startTime)
+        assertEquals("19:00", duoduoOcc.endTime)
+        assertEquals("16:30", duoduoOcc.baseStartTime)
+        assertEquals("外婆接送", duoduoOcc.responsiblePerson)
+        assertEquals("调至晚班", duoduoOcc.notes)
+        assertTrue(duoduoOcc.isOverridden)
+
+        // 当周周五与下周周三：三个孩子全部恢复默认 16:30-17:30 爸爸接送
+        val friOccurrences = ScheduleEngine.expandForDate(snapshot, friThisWeek)
+        assertEquals(3, friOccurrences.size)
+        assertTrue(friOccurrences.all { it.startTime == "16:30" && it.responsiblePerson == "爸爸接送" && !it.isOverridden })
+
+        val nextWedOccurrences = ScheduleEngine.expandForDate(snapshot, wedNextWeek)
+        assertEquals(3, nextWedOccurrences.size)
+        assertTrue(nextWedOccurrences.all { it.startTime == "16:30" && it.responsiblePerson == "爸爸接送" })
+    }
+
+    @Test
+    fun timeFormatter_24hAnd12hDisplay_neverMutatesStoredTime() {
+        assertEquals("00:00", TimeFormatter.formatTime("00:00", TimeDisplayFormat.HOUR_24))
+        assertEquals("上午 12:00", TimeFormatter.formatTime("00:00", TimeDisplayFormat.HOUR_12))
+
+        assertEquals("07:30", TimeFormatter.formatTime("07:30", TimeDisplayFormat.HOUR_24))
+        assertEquals("上午 7:30", TimeFormatter.formatTime("07:30", TimeDisplayFormat.HOUR_12))
+
+        assertEquals("12:00", TimeFormatter.formatTime("12:00", TimeDisplayFormat.HOUR_24))
+        assertEquals("下午 12:00", TimeFormatter.formatTime("12:00", TimeDisplayFormat.HOUR_12))
+
+        assertEquals("18:00", TimeFormatter.formatTime("18:00", TimeDisplayFormat.HOUR_24))
+        assertEquals("下午 6:00", TimeFormatter.formatTime("18:00", TimeDisplayFormat.HOUR_12))
+
+        assertEquals("23:59", TimeFormatter.formatTime("23:59", TimeDisplayFormat.HOUR_24))
+        assertEquals("下午 11:59", TimeFormatter.formatTime("23:59", TimeDisplayFormat.HOUR_12))
+
+        val storeFile = File(tempFolder.newFolder(), "state.json")
+        val controller = TimetableController(JsonStateStore(storeFile), initialDate = LocalDate.of(2026, 12, 21))
+        try {
+            val originalTimes = controller.uiState.value.activeSnapshot.tasks.map { it.id to (it.startTime to it.endTime) }
+            assertEquals(TimeDisplayFormat.HOUR_24, controller.uiState.value.persisted.timeDisplayFormat)
+
+            controller.toggleTimeDisplayFormat()
+            assertEquals(TimeDisplayFormat.HOUR_12, controller.uiState.value.persisted.timeDisplayFormat)
+            val after12hTimes = controller.uiState.value.activeSnapshot.tasks.map { it.id to (it.startTime to it.endTime) }
+            assertEquals(originalTimes, after12hTimes)
+
+            controller.toggleTimeDisplayFormat()
+            assertEquals(TimeDisplayFormat.HOUR_24, controller.uiState.value.persisted.timeDisplayFormat)
+            val after24hTimes = controller.uiState.value.activeSnapshot.tasks.map { it.id to (it.startTime to it.endTime) }
+            assertEquals(originalTimes, after24hTimes)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun parentPinVerification_lockoutAfterFiveFailures_andRecoveryAfterCooldown() {
+        assertFalse(PinAndPermissionManager.isValidPinFormat("123"))
+        assertFalse(PinAndPermissionManager.isValidPinFormat("1234567"))
+        assertFalse(PinAndPermissionManager.isValidPinFormat("12ab"))
+        assertTrue(PinAndPermissionManager.isValidPinFormat("2580"))
+        assertTrue(PinAndPermissionManager.isValidPinFormat("258096"))
+
+        var guard = PinAndPermissionManager.createPinGuard("2580")
+        val t0 = 1_000_000L
+
+        // 前 4 次输错：返回剩余尝试次数
+        for (attempt in 1..4) {
+            val res = PinAndPermissionManager.verifyPin("9999", guard, t0 + attempt * 100L)
+            assertTrue(res is PinVerifyResult.InvalidPin)
+            val invalid = res as PinVerifyResult.InvalidPin
+            assertEquals(5 - attempt, invalid.remainingAttempts)
+            guard = invalid.updatedGuard
+        }
+
+        // 第 5 次输错：触发 30 秒锁定
+        val fifth = PinAndPermissionManager.verifyPin("9999", guard, t0 + 500L)
+        assertTrue(fifth is PinVerifyResult.LockedOut)
+        guard = (fifth as PinVerifyResult.LockedOut).updatedGuard
+
+        // 锁定期间即使输入正确密码也拒绝解锁
+        val duringLockout = PinAndPermissionManager.verifyPin("2580", guard, t0 + 10_000L)
+        assertTrue(duringLockout is PinVerifyResult.LockedOut)
+
+        // 冷却 30 秒结束后输入正确密码：解锁成功并清零计数
+        val afterCooldown = PinAndPermissionManager.verifyPin("2580", guard, t0 + 31_000L)
+        assertTrue(afterCooldown is PinVerifyResult.Success)
+        val cleanGuard = (afterCooldown as PinVerifyResult.Success).updatedGuard
+        assertEquals(0, cleanGuard.failedAttempts)
+        assertEquals(0L, cleanGuard.lockoutUntilEpochMs)
+    }
+
+    @Test
+    fun permissionRules_parentDeviceKidsModeVsChildIndependentAccount() {
+        val storeFile = File(tempFolder.newFolder(), "perm_state.json")
+        val store = JsonStateStore(storeFile)
+        val controller = TimetableController(store, initialDate = LocalDate.of(2026, 12, 21))
+
+        try {
+            // 1) 未设置 PIN 前不允许裸进同机儿童模式，防止无锁状态
+            assertNotNull(controller.enterKidsModeOnDevice(LocalDemoSeed.CHILD_LELE_ID))
+
+            // 2) 设置家长 PIN 后进入「乐乐」同机儿童模式
+            assertNull(controller.configureParentPin(null, "1357"))
+            assertNull(controller.enterKidsModeOnDevice(LocalDemoSeed.CHILD_LELE_ID))
+
+            val kidsModeState = controller.uiState.value
+            assertTrue(kidsModeState.permissions.isReadOnly)
+            assertFalse(kidsModeState.permissions.canEditSchedule)
+            assertTrue(kidsModeState.permissions.canUnlockParentModeWithPin)
+            assertEquals(LocalDemoSeed.CHILD_LELE_ID, kidsModeState.permissions.effectiveChildFilterId)
+
+            // 儿童模式下尝试新增或删除日程必须被拒绝
+            val blockedSave = controller.saveScheduleTask(
+                ScheduleTask(
+                    id = "",
+                    familyId = LocalDemoSeed.DEMO_FAMILY_ID,
+                    title = "偷改游戏时间",
+                    childIds = listOf(LocalDemoSeed.CHILD_LELE_ID),
+                    startTime = "21:00",
+                    endTime = "23:00",
+                    scheduleType = ScheduleType.WEEKLY,
+                    daysOfWeek = setOf(1, 2, 3, 4, 5)
+                )
+            )
+            assertNotNull(blockedSave)
+
+            // 错误 PIN 无法切回家长模式，正确 PIN 解锁成功
+            assertNotNull(controller.unlockParentModeWithPin("0000"))
+            assertTrue(controller.uiState.value.permissions.isReadOnly)
+            assertNull(controller.unlockParentModeWithPin("1357"))
+            assertFalse(controller.uiState.value.permissions.isReadOnly)
+            assertTrue(controller.uiState.value.permissions.canEditSchedule)
+        } finally {
+            controller.close()
+        }
+
+        // 3) 儿童独立账号 (AccountRole.CHILD)：永久只读，绝不允许通过 PIN 解锁为家长模式
+        val demoSnap = LocalDemoSeed.createSampleSnapshot(LocalDate.of(2026, 12, 21))
+        val childAccountFile = File(tempFolder.newFolder(), "child_account.json")
+        val childAccountStore = JsonStateStore(childAccountFile)
+        childAccountStore.save(
+            PersistedAppState(
+                syncBackendMode = SyncBackendMode.SUPABASE_CLOUD,
+                pinGuard = PinAndPermissionManager.createPinGuard("1357"),
+                cloudSession = CloudSession(
+                    supabaseUrl = "https://example.supabase.co",
+                    supabaseAnonKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.example_anon_key",
+                    accessToken = "", // 离线缓存态，避免单测发起真实网络请求
+                    userId = "child-user-99",
+                    userEmail = "duoduo@example.com",
+                    familyId = demoSnap.family.id,
+                    accountRole = AccountRole.CHILD,
+                    boundChildId = LocalDemoSeed.CHILD_DUODUO_ID
+                ).copy(accessToken = "offline-jwt-token"),
+                localDemoSnapshot = demoSnap,
+                cloudCachedSnapshot = demoSnap
+            )
+        )
+
+        val loadedChildState = childAccountStore.loadOrDefault()
+        val childPerms = PinAndPermissionManager.resolvePermissions(loadedChildState)
+        assertTrue(childPerms.isChildIndependentAccount)
+        assertTrue(childPerms.isReadOnly)
+        assertFalse(childPerms.canEditSchedule)
+        assertFalse(childPerms.canManageFamilyAndPin)
+        assertFalse(childPerms.canUnlockParentModeWithPin)
+        assertEquals(LocalDemoSeed.CHILD_DUODUO_ID, childPerms.effectiveChildFilterId)
+    }
+
+    @Test
+    fun jsonCodecAndFileStore_supabasePayloadAndOfflineCacheRoundTrip() {
+        val refDate = LocalDate.of(2026, 12, 21)
+        val sample = LocalDemoSeed.createSampleSnapshot(refDate)
+
+        // 验证 Supabase PostgREST 行协议往返无损
+        val encodedTask = JsonCodec.encodeTaskRow(sample.tasks.first())
+        assertTrue(encodedTask.has("days_of_week"))
+        assertTrue(encodedTask.has("child_ids"))
+        assertEquals(sample.tasks.first(), JsonCodec.decodeTaskRow(encodedTask))
+
+        val encodedEx = JsonCodec.encodeExceptionRow(sample.exceptions.first())
+        assertEquals("OVERRIDE", encodedEx.getString("exception_type"))
+        assertEquals(sample.exceptions.first(), JsonCodec.decodeExceptionRow(encodedEx))
+
+        // 验证完整本地离线缓存写入磁盘并重新读取一致
+        val cacheFile = File(tempFolder.newFolder(), "offline_cache.json")
+        val store = JsonStateStore(cacheFile)
+        val stateToSave = PersistedAppState(
+            syncBackendMode = SyncBackendMode.SUPABASE_CLOUD,
+            timeDisplayFormat = TimeDisplayFormat.HOUR_12,
+            pinGuard = PinAndPermissionManager.createPinGuard("8866"),
+            cloudSession = CloudSession(
+                supabaseUrl = "https://demo-family.supabase.co",
+                supabaseAnonKey = "anon_public_key_12345678901234567890",
+                accessToken = "token_abc",
+                refreshToken = "refresh_xyz",
+                userId = "parent-uid-1",
+                userEmail = "mama@example.com",
+                familyId = sample.family.id,
+                accountRole = AccountRole.PARENT
+            ),
+            localDemoSnapshot = sample,
+            cloudCachedSnapshot = sample.copy(lastSyncedLabel = "云端已同步 12:00:00")
+        )
+        store.save(stateToSave)
+
+        val reloaded = store.loadOrDefault(refDate)
+        assertEquals(SyncBackendMode.SUPABASE_CLOUD, reloaded.syncBackendMode)
+        assertEquals(TimeDisplayFormat.HOUR_12, reloaded.timeDisplayFormat)
+        assertEquals("mama@example.com", reloaded.cloudSession.userEmail)
+        assertEquals(sample.children, reloaded.cloudCachedSnapshot?.children)
+        assertEquals(sample.tasks, reloaded.cloudCachedSnapshot?.tasks)
+        assertEquals(sample.exceptions, reloaded.cloudCachedSnapshot?.exceptions)
+        assertEquals("云端已同步 12:00:00", reloaded.cloudCachedSnapshot?.lastSyncedLabel)
+    }
+}

@@ -1,0 +1,15 @@
+.gradle/
+.tools/
+local.properties
+build/
+app/build/
+.idea/
+*.iml
+*.apk
+!dist/
+!dist/KidsTimetableApp-debug.apk
+*.aab
+*.keystore
+*.jks
+.DS_Store
+Thumbs.db

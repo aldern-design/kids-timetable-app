@@ -1,0 +1,429 @@
+package com.kidstimetable.app
+
+import android.app.Application
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.AndroidViewModel
+import com.kidstimetable.app.data.JsonStateStore
+import com.kidstimetable.app.data.TimetableController
+import com.kidstimetable.app.data.TopDestination
+import com.kidstimetable.app.model.CalendarViewType
+import com.kidstimetable.app.model.ExceptionType
+import com.kidstimetable.app.model.ExpandedOccurrence
+import com.kidstimetable.app.model.ScheduleTask
+import com.kidstimetable.app.ui.components.ChildFilterAndViewBar
+import com.kidstimetable.app.ui.components.EnterKidsModeDialog
+import com.kidstimetable.app.ui.components.OccurrenceDetailAndExceptionDialog
+import com.kidstimetable.app.ui.components.TaskEditorDialog
+import com.kidstimetable.app.ui.components.TimetableTopBar
+import com.kidstimetable.app.ui.components.UnlockParentPinDialog
+import com.kidstimetable.app.ui.components.formatPeriodTitle
+import com.kidstimetable.app.ui.screens.CloudSyncScreen
+import com.kidstimetable.app.ui.screens.DayTimetableView
+import com.kidstimetable.app.ui.screens.FamilyManagementScreen
+import com.kidstimetable.app.ui.screens.MonthTimetableView
+import com.kidstimetable.app.ui.screens.WeekTimetableView
+import com.kidstimetable.app.ui.theme.KidsTimetableTheme
+import java.io.File
+import java.time.LocalDate
+
+class TimetableAppViewModel(application: Application) : AndroidViewModel(application) {
+    val controller = TimetableController(
+        stateStore = JsonStateStore(File(application.filesDir, "kids_timetable_state.json"))
+    )
+
+    override fun onCleared() {
+        controller.close()
+        super.onCleared()
+    }
+}
+
+class MainActivity : ComponentActivity() {
+    private val viewModel: TimetableAppViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            KidsTimetableTheme {
+                KidsTimetableRoot(controller = viewModel.controller)
+            }
+        }
+    }
+}
+
+@Composable
+fun KidsTimetableRoot(controller: TimetableController) {
+    val state by controller.uiState.collectAsState()
+    val config = LocalConfiguration.current
+    val isTabletWide = config.screenWidthDp >= 720
+
+    var showTaskEditor by remember { mutableStateOf(false) }
+    var editingTask by remember { mutableStateOf<ScheduleTask?>(null) }
+    var defaultEditorDate by remember { mutableStateOf<LocalDate?>(null) }
+    var activeOccurrence by remember { mutableStateOf<ExpandedOccurrence?>(null) }
+    var showEnterKidsDialog by remember { mutableStateOf(false) }
+    var showUnlockPinDialog by remember { mutableStateOf(false) }
+
+    val availableDestinations = remember(state.permissions.canManageFamilyAndPin) {
+        if (state.permissions.canManageFamilyAndPin) {
+            listOf(TopDestination.TIMETABLE, TopDestination.FAMILY, TopDestination.CLOUD_SYNC)
+        } else {
+            listOf(TopDestination.TIMETABLE, TopDestination.CLOUD_SYNC)
+        }
+    }
+
+    val navBadge: (TopDestination) -> String = { dest ->
+        when (dest) {
+            TopDestination.TIMETABLE -> "日历"
+            TopDestination.FAMILY -> "家庭"
+            TopDestination.CLOUD_SYNC -> "同步"
+        }
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .safeDrawingPadding(),
+        color = MaterialTheme.colorScheme.background
+    ) {
+        if (isTabletWide) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                NavigationRail(
+                    containerColor = MaterialTheme.colorScheme.surface
+                ) {
+                    availableDestinations.forEach { dest ->
+                        NavigationRailItem(
+                            selected = state.currentTab == dest,
+                            onClick = { controller.selectTab(dest) },
+                            icon = {
+                                Text(
+                                    text = navBadge(dest),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                            },
+                            label = { Text(dest.label) }
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                ) {
+                    MainScreenBody(
+                        state = state,
+                        isWideScreen = true,
+                        controller = controller,
+                        onOpenNewTask = { date ->
+                            editingTask = null
+                            defaultEditorDate = date
+                            showTaskEditor = true
+                        },
+                        onSelectOccurrence = { activeOccurrence = it },
+                        onRequestEnterKidsMode = { showEnterKidsDialog = true },
+                        onRequestUnlockParentMode = { showUnlockPinDialog = true }
+                    )
+                }
+            }
+        } else {
+            Scaffold(
+                bottomBar = {
+                    NavigationBar {
+                        availableDestinations.forEach { dest ->
+                            NavigationBarItem(
+                                selected = state.currentTab == dest,
+                                onClick = { controller.selectTab(dest) },
+                                icon = {
+                                    Text(
+                                        text = navBadge(dest),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    )
+                                },
+                                label = { Text(dest.label) }
+                            )
+                        }
+                    }
+                }
+            ) { innerPadding ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                ) {
+                    MainScreenBody(
+                        state = state,
+                        isWideScreen = false,
+                        controller = controller,
+                        onOpenNewTask = { date ->
+                            editingTask = null
+                            defaultEditorDate = date
+                            showTaskEditor = true
+                        },
+                        onSelectOccurrence = { activeOccurrence = it },
+                        onRequestEnterKidsMode = { showEnterKidsDialog = true },
+                        onRequestUnlockParentMode = { showUnlockPinDialog = true }
+                    )
+                }
+            }
+        }
+    }
+
+    // ---- 弹窗层 ----
+
+    if (showTaskEditor && state.permissions.canEditSchedule) {
+        TaskEditorDialog(
+            initialTask = editingTask,
+            children = state.activeSnapshot.children,
+            defaultDate = defaultEditorDate ?: state.selectedDate,
+            timeFormat = state.persisted.timeDisplayFormat,
+            onDismiss = {
+                showTaskEditor = false
+                editingTask = null
+                defaultEditorDate = null
+            },
+            onSave = { draft -> controller.saveScheduleTask(draft) }
+        )
+    }
+
+    val selectedOcc = activeOccurrence
+    if (selectedOcc != null) {
+        val rawTask = state.activeSnapshot.tasks.firstOrNull { it.id == selectedOcc.taskId }
+        OccurrenceDetailAndExceptionDialog(
+            occurrence = selectedOcc,
+            underlyingTask = rawTask,
+            canEdit = state.permissions.canEditSchedule,
+            timeFormat = state.persisted.timeDisplayFormat,
+            onDismiss = { activeOccurrence = null },
+            onSkipSingleOccurrence = { notes ->
+                controller.saveSingleOccurrenceException(
+                    taskId = selectedOcc.taskId,
+                    childId = selectedOcc.childId,
+                    date = selectedOcc.date,
+                    type = ExceptionType.SKIP,
+                    overrideNotes = notes
+                )
+            },
+            onOverrideSingleOccurrence = { st, et, resp, notes ->
+                controller.saveSingleOccurrenceException(
+                    taskId = selectedOcc.taskId,
+                    childId = selectedOcc.childId,
+                    date = selectedOcc.date,
+                    type = ExceptionType.OVERRIDE,
+                    overrideStartTime = st,
+                    overrideEndTime = et,
+                    overrideResponsiblePerson = resp,
+                    overrideNotes = notes
+                )
+            },
+            onRestoreDefaultOccurrence = {
+                controller.clearSingleOccurrenceException(
+                    taskId = selectedOcc.taskId,
+                    childId = selectedOcc.childId,
+                    date = selectedOcc.date
+                )
+            },
+            onRequestEditWholeSeries = {
+                if (rawTask != null) {
+                    editingTask = rawTask
+                    defaultEditorDate = LocalDate.parse(selectedOcc.date)
+                    showTaskEditor = true
+                }
+            },
+            onRequestDeleteWholeSeries = {
+                controller.deleteScheduleTask(selectedOcc.taskId)
+            }
+        )
+    }
+
+    if (showEnterKidsDialog) {
+        EnterKidsModeDialog(
+            children = state.activeSnapshot.children,
+            isPinAlreadySet = controller.isPinConfigured(),
+            onSetPinAndEnter = { newPin, childId ->
+                val pinErr = controller.configureParentPin(null, newPin)
+                pinErr ?: controller.enterKidsModeOnDevice(childId)
+            },
+            onEnterWithExistingPin = { childId ->
+                controller.enterKidsModeOnDevice(childId)
+            },
+            onDismiss = { showEnterKidsDialog = false }
+        )
+    }
+
+    if (showUnlockPinDialog) {
+        UnlockParentPinDialog(
+            onVerifyPin = { pin -> controller.unlockParentModeWithPin(pin) },
+            onDismiss = { showUnlockPinDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun MainScreenBody(
+    state: com.kidstimetable.app.data.TimetableUiState,
+    isWideScreen: Boolean,
+    controller: TimetableController,
+    onOpenNewTask: (LocalDate) -> Unit,
+    onSelectOccurrence: (ExpandedOccurrence) -> Unit,
+    onRequestEnterKidsMode: () -> Unit,
+    onRequestUnlockParentMode: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        TimetableTopBar(
+            state = state,
+            onToggleTimeFormat = { controller.toggleTimeDisplayFormat() },
+            onRequestEnterKidsMode = onRequestEnterKidsMode,
+            onRequestUnlockParentMode = onRequestUnlockParentMode,
+            onRequestAddTask = { onOpenNewTask(state.selectedDate) }
+        )
+
+        if (state.errorBanner != null || state.statusBanner != null) {
+            val isErr = state.errorBanner != null
+            Surface(
+                color = if (isErr) Color(0xFFFEE2E2) else Color(0xFFDBEAFE),
+                shape = RoundedCornerShape(0.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = (state.errorBanner ?: state.statusBanner).orEmpty(),
+                        color = if (isErr) Color(0xFFB91C1C) else Color(0xFF1E3A8A),
+                        fontSize = 13.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { controller.dismissBanners() }) {
+                        Text("知道了", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
+        when (state.currentTab) {
+            TopDestination.TIMETABLE -> {
+                ChildFilterAndViewBar(
+                    children = state.activeSnapshot.children,
+                    selectedChildId = state.permissions.effectiveChildFilterId,
+                    isReadOnly = state.permissions.isReadOnly,
+                    calendarViewType = state.calendarViewType,
+                    dateTitle = formatPeriodTitle(state.calendarViewType, state.selectedDate),
+                    onSelectChild = { controller.selectChildFilter(it) },
+                    onSelectViewType = { controller.setCalendarViewType(it) },
+                    onPrevPeriod = { controller.stepDate(-1) },
+                    onToday = { controller.jumpToToday() },
+                    onNextPeriod = { controller.stepDate(1) }
+                )
+
+                Box(modifier = Modifier.weight(1f)) {
+                    when (state.calendarViewType) {
+                        CalendarViewType.DAY -> DayTimetableView(
+                            snapshot = state.activeSnapshot,
+                            selectedDate = state.selectedDate,
+                            childFilterId = state.permissions.effectiveChildFilterId,
+                            timeFormat = state.persisted.timeDisplayFormat,
+                            showAll24Hours = state.showAll24HoursInDayView,
+                            canEdit = state.permissions.canEditSchedule,
+                            isWideScreen = isWideScreen,
+                            onToggleShowAll24Hours = { controller.toggleDay24HourSlots() },
+                            onClickOccurrence = onSelectOccurrence,
+                            onRequestAddAtDate = onOpenNewTask
+                        )
+                        CalendarViewType.WEEK -> WeekTimetableView(
+                            snapshot = state.activeSnapshot,
+                            selectedDate = state.selectedDate,
+                            childFilterId = state.permissions.effectiveChildFilterId,
+                            timeFormat = state.persisted.timeDisplayFormat,
+                            isWideScreen = isWideScreen,
+                            useGridOnPhone = state.useGridInPhoneWeekView,
+                            onTogglePhoneLayout = { controller.togglePhoneWeekLayout() },
+                            onSelectDate = { date ->
+                                controller.selectDate(date)
+                            },
+                            onClickOccurrence = onSelectOccurrence
+                        )
+                        CalendarViewType.MONTH -> MonthTimetableView(
+                            snapshot = state.activeSnapshot,
+                            selectedDate = state.selectedDate,
+                            childFilterId = state.permissions.effectiveChildFilterId,
+                            timeFormat = state.persisted.timeDisplayFormat,
+                            canEdit = state.permissions.canEditSchedule,
+                            isWideScreen = isWideScreen,
+                            onSelectDate = { controller.selectDate(it) },
+                            onClickOccurrence = onSelectOccurrence,
+                            onRequestAddAtDate = onOpenNewTask
+                        )
+                    }
+                }
+            }
+
+            TopDestination.FAMILY -> {
+                FamilyManagementScreen(
+                    state = state,
+                    onUpdateFamilyName = { controller.updateFamilyName(it) },
+                    onSaveChild = { id, nick, hex -> controller.saveChildProfile(id, nick, hex) },
+                    onDeleteChild = { controller.deleteChildProfile(it) },
+                    onConfigurePin = { cur, next -> controller.configureParentPin(cur, next) },
+                    onResetDemoData = { controller.resetLocalDemoData() }
+                )
+            }
+
+            TopDestination.CLOUD_SYNC -> {
+                CloudSyncScreen(
+                    state = state,
+                    onSaveEndpoint = { u, k -> controller.saveSupabaseEndpoint(u, k) },
+                    onAuthenticate = { e, p, up -> controller.authenticateSupabase(e, p, up) },
+                    onCreateCloudFamily = { fn, dn -> controller.createCloudFamily(fn, dn) },
+                    onJoinCloudFamily = { code, dn -> controller.joinCloudFamilyByInvite(code, dn) },
+                    onRefreshNow = { controller.refreshCloudNow() },
+                    onSwitchToLocalDemo = { controller.switchToLocalDemoMode() },
+                    onSignOut = { controller.signOutCloudAccount() }
+                )
+            }
+        }
+    }
+}

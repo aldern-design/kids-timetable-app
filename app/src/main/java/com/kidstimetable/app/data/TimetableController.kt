@@ -1,0 +1,954 @@
+package com.kidstimetable.app.data
+
+import com.kidstimetable.app.domain.EffectivePermissions
+import com.kidstimetable.app.domain.PinAndPermissionManager
+import com.kidstimetable.app.domain.PinVerifyResult
+import com.kidstimetable.app.domain.TimeFormatter
+import com.kidstimetable.app.model.CalendarViewType
+import com.kidstimetable.app.model.ChildProfile
+import com.kidstimetable.app.model.CloudSession
+import com.kidstimetable.app.model.DeviceViewMode
+import com.kidstimetable.app.model.ExceptionType
+import com.kidstimetable.app.model.FamilySnapshot
+import com.kidstimetable.app.model.PersistedAppState
+import com.kidstimetable.app.model.ScheduleTask
+import com.kidstimetable.app.model.ScheduleType
+import com.kidstimetable.app.model.SyncBackendMode
+import com.kidstimetable.app.model.TaskException
+import com.kidstimetable.app.model.TimeDisplayFormat
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.security.SecureRandom
+import java.time.LocalDate
+import java.util.UUID
+
+enum class TopDestination(val label: String) {
+    TIMETABLE("时间表"),
+    FAMILY("家庭与孩子"),
+    CLOUD_SYNC("云同步")
+}
+
+data class TimetableUiState(
+    val persisted: PersistedAppState,
+    val activeSnapshot: FamilySnapshot,
+    val permissions: EffectivePermissions,
+    val currentTab: TopDestination = TopDestination.TIMETABLE,
+    val calendarViewType: CalendarViewType = CalendarViewType.WEEK,
+    val selectedDate: LocalDate = LocalDate.now(),
+    val showAll24HoursInDayView: Boolean = false,
+    val useGridInPhoneWeekView: Boolean = true,
+    val realtimeConnected: Boolean = false,
+    val isSyncing: Boolean = false,
+    val statusBanner: String? = null,
+    val errorBanner: String? = null
+)
+
+class TimetableController(
+    private val stateStore: JsonStateStore,
+    private val syncClient: SupabaseSyncClient = SupabaseSyncClient(),
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    initialDate: LocalDate = LocalDate.now()
+) {
+    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val inviteRandom = SecureRandom()
+
+    private val _uiState: MutableStateFlow<TimetableUiState>
+    val uiState: StateFlow<TimetableUiState>
+
+    init {
+        val loaded = stateStore.loadOrDefault(initialDate)
+        _uiState = MutableStateFlow(buildUiState(loaded, selectedDate = initialDate))
+        uiState = _uiState.asStateFlow()
+
+        if (loaded.syncBackendMode == SyncBackendMode.SUPABASE_CLOUD && loaded.cloudSession.hasJoinedFamily) {
+            startRealtimeAndRefresh()
+        }
+    }
+
+    fun close() {
+        syncClient.disconnectRealtime()
+        scope.cancel()
+    }
+
+    // ---- 导航与显示偏好（个人视图切换，不改变底层时间数据） ----
+
+    fun selectTab(tab: TopDestination) {
+        val perms = _uiState.value.permissions
+        if (tab == TopDestination.FAMILY && !perms.canManageFamilyAndPin) {
+            postError("儿童只读视图下不可进入家庭管理")
+            return
+        }
+        _uiState.value = _uiState.value.copy(currentTab = tab, errorBanner = null)
+    }
+
+    fun setCalendarViewType(viewType: CalendarViewType) {
+        _uiState.value = _uiState.value.copy(calendarViewType = viewType)
+    }
+
+    fun selectDate(date: LocalDate) {
+        _uiState.value = _uiState.value.copy(selectedDate = date)
+    }
+
+    fun stepDate(offset: Long) {
+        val cur = _uiState.value
+        val nextDate = when (cur.calendarViewType) {
+            CalendarViewType.DAY -> cur.selectedDate.plusDays(offset)
+            CalendarViewType.WEEK -> cur.selectedDate.plusWeeks(offset)
+            CalendarViewType.MONTH -> cur.selectedDate.plusMonths(offset)
+        }
+        _uiState.value = cur.copy(selectedDate = nextDate)
+    }
+
+    fun jumpToToday() {
+        _uiState.value = _uiState.value.copy(selectedDate = LocalDate.now())
+    }
+
+    fun toggleTimeDisplayFormat() {
+        val cur = _uiState.value.persisted
+        val nextFormat = if (cur.timeDisplayFormat == TimeDisplayFormat.HOUR_24) {
+            TimeDisplayFormat.HOUR_12
+        } else {
+            TimeDisplayFormat.HOUR_24
+        }
+        persistAndPublish(
+            cur.copy(timeDisplayFormat = nextFormat),
+            status = "已切换为${nextFormat.label}"
+        )
+    }
+
+    fun toggleDay24HourSlots() {
+        val cur = _uiState.value
+        _uiState.value = cur.copy(showAll24HoursInDayView = !cur.showAll24HoursInDayView)
+    }
+
+    fun togglePhoneWeekLayout() {
+        val cur = _uiState.value
+        _uiState.value = cur.copy(useGridInPhoneWeekView = !cur.useGridInPhoneWeekView)
+    }
+
+    fun selectChildFilter(childId: String?) {
+        val cur = _uiState.value
+        if (cur.permissions.isReadOnly) return
+        persistAndPublish(cur.persisted.copy(selectedChildFilterId = childId))
+    }
+
+    fun dismissBanners() {
+        _uiState.value = _uiState.value.copy(statusBanner = null, errorBanner = null)
+    }
+
+    // ---- 家长密码 (PIN) 与同设备儿童模式切换 ----
+
+    fun isPinConfigured(): Boolean = _uiState.value.persisted.pinGuard.isPinSet
+
+    fun configureParentPin(currentPinIfSet: String?, newPin: String): String? {
+        val state = _uiState.value
+        if (!state.permissions.canManageFamilyAndPin) {
+            return "当前为儿童只读模式，无法修改家长密码"
+        }
+        if (!PinAndPermissionManager.isValidPinFormat(newPin)) {
+            return "请输入 4 至 6 位数字作为家长密码"
+        }
+        if (state.persisted.pinGuard.isPinSet) {
+            val verify = PinAndPermissionManager.verifyPin(
+                pinInput = currentPinIfSet.orEmpty(),
+                current = state.persisted.pinGuard
+            )
+            when (verify) {
+                is PinVerifyResult.LockedOut -> {
+                    persistAndPublish(state.persisted.copy(pinGuard = verify.updatedGuard))
+                    return "原密码连续错误过多，请等待 ${verify.remainingSeconds} 秒后再试"
+                }
+                is PinVerifyResult.InvalidPin -> {
+                    persistAndPublish(state.persisted.copy(pinGuard = verify.updatedGuard))
+                    return "原家长密码不正确（剩余 ${verify.remainingAttempts} 次机会）"
+                }
+                PinVerifyResult.PinNotConfigured -> Unit
+                is PinVerifyResult.Success -> Unit
+            }
+        }
+        val newGuard = PinAndPermissionManager.createPinGuard(newPin)
+        persistAndPublish(
+            state.persisted.copy(pinGuard = newGuard),
+            status = "家长密码已保存"
+        )
+        return null
+    }
+
+    fun enterKidsModeOnDevice(childId: String): String? {
+        val state = _uiState.value
+        if (!state.permissions.canSwitchToKidsModeOnDevice) {
+            return "当前状态无法切换同设备儿童模式"
+        }
+        if (!state.persisted.pinGuard.isPinSet) {
+            return "请先设置 4-6 位家长密码，以防孩子自行切回家长模式"
+        }
+        val targetChild = state.activeSnapshot.children.firstOrNull { it.id == childId }
+            ?: state.activeSnapshot.children.firstOrNull()
+            ?: return "请先添加至少一位孩子档案"
+
+        val updated = state.persisted.copy(
+            deviceViewMode = DeviceViewMode.KIDS_MODE_ON_PARENT_DEVICE,
+            lockedChildIdOnParentDevice = targetChild.id
+        )
+        persistAndPublish(
+            updated,
+            forceTab = TopDestination.TIMETABLE,
+            status = "已进入「${targetChild.nickname}」的儿童只读模式"
+        )
+        return null
+    }
+
+    fun unlockParentModeWithPin(pinInput: String, nowEpochMs: Long = System.currentTimeMillis()): String? {
+        val state = _uiState.value
+        if (state.permissions.isChildIndependentAccount) {
+            return "儿童独立账号仅限查看日程，不支持解锁家长模式"
+        }
+        if (!state.permissions.canUnlockParentModeWithPin) {
+            return null
+        }
+        return when (val res = PinAndPermissionManager.verifyPin(pinInput, state.persisted.pinGuard, nowEpochMs)) {
+            is PinVerifyResult.Success -> {
+                val updated = state.persisted.copy(
+                    deviceViewMode = DeviceViewMode.PARENT_MODE,
+                    lockedChildIdOnParentDevice = null,
+                    pinGuard = res.updatedGuard
+                )
+                persistAndPublish(updated, status = "验证通过，已返回家长管理模式")
+                null
+            }
+            is PinVerifyResult.InvalidPin -> {
+                persistAndPublish(state.persisted.copy(pinGuard = res.updatedGuard))
+                "家长密码错误，还可尝试 ${res.remainingAttempts} 次"
+            }
+            is PinVerifyResult.LockedOut -> {
+                persistAndPublish(state.persisted.copy(pinGuard = res.updatedGuard))
+                "密码错误次数过多，请 ${res.remainingSeconds} 秒后再试"
+            }
+            PinVerifyResult.PinNotConfigured -> {
+                val updated = state.persisted.copy(
+                    deviceViewMode = DeviceViewMode.PARENT_MODE,
+                    lockedChildIdOnParentDevice = null
+                )
+                persistAndPublish(updated)
+                null
+            }
+        }
+    }
+
+    // ---- 家庭与孩子档案增删改（仅家长权限可执行） ----
+
+    fun updateFamilyName(newName: String): String? {
+        val clean = newName.trim()
+        if (clean.isBlank()) return "家庭名称不能为空"
+        val cur = _uiState.value
+        if (!cur.permissions.canManageFamilyAndPin) return "仅家长模式可修改家庭名称"
+
+        if (cur.persisted.syncBackendMode == SyncBackendMode.LOCAL_DEMO) {
+            val snap = cur.persisted.localDemoSnapshot
+            val updatedSnap = snap.copy(
+                family = snap.family.copy(name = clean),
+                lastSyncedLabel = "本地已保存"
+            )
+            persistAndPublish(cur.persisted.copy(localDemoSnapshot = updatedSnap), status = "家庭名称已更新")
+            return null
+        }
+
+        runCloudMutation("家庭名称已同步更新") { session ->
+            syncClient.updateFamilyName(session, session.familyId, clean)
+        }
+        return null
+    }
+
+    fun saveChildProfile(existingId: String?, nickname: String, colorHex: String): String? {
+        val cleanName = nickname.trim()
+        if (cleanName.isBlank()) return "请输入孩子昵称"
+        val cur = _uiState.value
+        if (!cur.permissions.canManageFamilyAndPin) return "仅家长模式可管理孩子档案"
+
+        val snap = cur.activeSnapshot
+        val existing = existingId?.let { id -> snap.children.firstOrNull { it.id == id } }
+        val profile = ChildProfile(
+            id = existing?.id ?: UUID.randomUUID().toString(),
+            familyId = snap.family.id,
+            nickname = cleanName,
+            colorHex = colorHex,
+            childInviteCode = existing?.childInviteCode ?: generateInviteCode("KD"),
+            sortOrder = existing?.sortOrder ?: snap.children.size
+        )
+
+        if (cur.persisted.syncBackendMode == SyncBackendMode.LOCAL_DEMO) {
+            val nextChildren = if (existing != null) {
+                snap.children.map { if (it.id == profile.id) profile else it }
+            } else {
+                snap.children + profile
+            }
+            persistAndPublish(
+                cur.persisted.copy(localDemoSnapshot = snap.copy(children = nextChildren)),
+                status = "已保存孩子档案：${profile.nickname}"
+            )
+            return null
+        }
+
+        runCloudMutation("已同步保存孩子档案：${profile.nickname}") { session ->
+            syncClient.upsertChild(session, profile.copy(familyId = session.familyId))
+        }
+        return null
+    }
+
+    fun deleteChildProfile(childId: String): String? {
+        val cur = _uiState.value
+        if (!cur.permissions.canManageFamilyAndPin) return "仅家长模式可删除孩子档案"
+        val snap = cur.activeSnapshot
+        if (snap.children.size <= 1) return "家庭至少需保留一位孩子档案"
+
+        if (cur.persisted.syncBackendMode == SyncBackendMode.LOCAL_DEMO) {
+            val nextChildren = snap.children.filterNot { it.id == childId }
+            val nextTasks = snap.tasks.mapNotNull { task ->
+                val remaining = task.childIds.filterNot { it == childId }
+                if (remaining.isEmpty()) null else task.copy(childIds = remaining)
+            }
+            val nextExceptions = snap.exceptions.filterNot { it.childId == childId }
+            val nextFilter = cur.persisted.selectedChildFilterId?.takeIf { it != childId }
+            persistAndPublish(
+                cur.persisted.copy(
+                    selectedChildFilterId = nextFilter,
+                    localDemoSnapshot = snap.copy(
+                        children = nextChildren,
+                        tasks = nextTasks,
+                        exceptions = nextExceptions
+                    )
+                ),
+                status = "已移除该孩子档案及关联安排"
+            )
+            return null
+        }
+
+        runCloudMutation("已从云端移除该孩子档案") { session ->
+            val affectedTasks = snap.tasks.filter { childId in it.childIds }
+            for (task in affectedTasks) {
+                val remaining = task.childIds.filterNot { it == childId }
+                if (remaining.isEmpty()) {
+                    syncClient.deleteTask(session, task.id)
+                } else {
+                    syncClient.upsertTask(session, task.copy(childIds = remaining))
+                }
+            }
+            syncClient.deleteChild(session, childId)
+        }
+        return null
+    }
+
+    // ---- 日程任务与单日单孩例外增删改（仅家长权限可执行） ----
+
+    fun saveScheduleTask(draft: ScheduleTask): String? {
+        val cur = _uiState.value
+        if (!cur.permissions.canEditSchedule) return "当前为儿童只读模式，仅家长可编辑日程"
+        if (draft.title.trim().isBlank()) return "请填写日程名称"
+        if (draft.childIds.isEmpty()) return "请至少勾选一位孩子"
+        if (!TimeFormatter.isValidTimeRange(draft.startTime, draft.endTime)) {
+            return "请设置有效的开始与结束时间（格式 HH:mm，且结束时间晚于开始时间）"
+        }
+        when (draft.scheduleType) {
+            ScheduleType.WEEKLY -> {
+                if (draft.daysOfWeek.isEmpty()) return "每周重复任务请至少选择一天（周一至周日）"
+                if (!draft.startDate.isNullOrBlank() && !TimeFormatter.isValidIsoDate(draft.startDate)) {
+                    return "生效开始日期格式应为 YYYY-MM-DD"
+                }
+                if (!draft.endDate.isNullOrBlank() && !TimeFormatter.isValidIsoDate(draft.endDate)) {
+                    return "生效结束日期格式应为 YYYY-MM-DD"
+                }
+                if (!draft.startDate.isNullOrBlank() && !draft.endDate.isNullOrBlank() && draft.endDate < draft.startDate) {
+                    return "生效结束日期不能早于开始日期"
+                }
+            }
+            ScheduleType.SINGLE_DATE -> {
+                if (draft.singleDate.isNullOrBlank() || !TimeFormatter.isValidIsoDate(draft.singleDate)) {
+                    return "单次日程请填写有效日期（YYYY-MM-DD）"
+                }
+            }
+        }
+
+        val snap = cur.activeSnapshot
+        val normalized = draft.copy(
+            id = draft.id.ifBlank { UUID.randomUUID().toString() },
+            familyId = snap.family.id,
+            title = draft.title.trim(),
+            responsiblePerson = draft.responsiblePerson.trim(),
+            notes = draft.notes.trim(),
+            singleDate = if (draft.scheduleType == ScheduleType.SINGLE_DATE) draft.singleDate?.trim() else null,
+            daysOfWeek = if (draft.scheduleType == ScheduleType.WEEKLY) draft.daysOfWeek else emptySet(),
+            startDate = if (draft.scheduleType == ScheduleType.WEEKLY) draft.startDate?.trim()?.ifBlank { null } else null,
+            endDate = if (draft.scheduleType == ScheduleType.WEEKLY) draft.endDate?.trim()?.ifBlank { null } else null
+        )
+
+        if (cur.persisted.syncBackendMode == SyncBackendMode.LOCAL_DEMO) {
+            val exists = snap.tasks.any { it.id == normalized.id }
+            val nextTasks = if (exists) {
+                snap.tasks.map { if (it.id == normalized.id) normalized else it }
+            } else {
+                snap.tasks + normalized
+            }
+            val validExceptions = snap.exceptions.filterNot {
+                it.taskId == normalized.id && it.childId !in normalized.childIds
+            }
+            persistAndPublish(
+                cur.persisted.copy(
+                    localDemoSnapshot = snap.copy(tasks = nextTasks, exceptions = validExceptions)
+                ),
+                status = "已保存日程：${normalized.title}"
+            )
+            return null
+        }
+
+        runCloudMutation("已同步日程：${normalized.title}") { session ->
+            syncClient.upsertTask(session, normalized.copy(familyId = session.familyId))
+        }
+        return null
+    }
+
+    fun deleteScheduleTask(taskId: String): String? {
+        val cur = _uiState.value
+        if (!cur.permissions.canEditSchedule) return "当前为儿童只读模式，无法删除日程"
+
+        if (cur.persisted.syncBackendMode == SyncBackendMode.LOCAL_DEMO) {
+            val snap = cur.persisted.localDemoSnapshot
+            persistAndPublish(
+                cur.persisted.copy(
+                    localDemoSnapshot = snap.copy(
+                        tasks = snap.tasks.filterNot { it.id == taskId },
+                        exceptions = snap.exceptions.filterNot { it.taskId == taskId }
+                    )
+                ),
+                status = "已删除该日程任务"
+            )
+            return null
+        }
+
+        runCloudMutation("已从云端删除该日程任务") { session ->
+            syncClient.deleteTask(session, taskId)
+        }
+        return null
+    }
+
+    fun saveSingleOccurrenceException(
+        taskId: String,
+        childId: String,
+        date: String,
+        type: ExceptionType,
+        overrideStartTime: String? = null,
+        overrideEndTime: String? = null,
+        overrideResponsiblePerson: String? = null,
+        overrideNotes: String? = null
+    ): String? {
+        val cur = _uiState.value
+        if (!cur.permissions.canEditSchedule) return "当前为儿童只读模式，无法调整日程"
+
+        if (type == ExceptionType.OVERRIDE) {
+            val st = overrideStartTime?.trim().orEmpty()
+            val et = overrideEndTime?.trim().orEmpty()
+            if (!TimeFormatter.isValidTimeRange(st, et)) {
+                return "单次调整时间格式需为 HH:mm，且结束时间晚于开始时间"
+            }
+        }
+
+        val snap = cur.activeSnapshot
+        val existing = snap.exceptions.firstOrNull {
+            it.taskId == taskId && it.childId == childId && it.exceptionDate == date
+        }
+        val ex = TaskException(
+            id = existing?.id ?: UUID.randomUUID().toString(),
+            familyId = snap.family.id,
+            taskId = taskId,
+            childId = childId,
+            exceptionDate = date,
+            type = type,
+            overrideStartTime = if (type == ExceptionType.OVERRIDE) overrideStartTime?.trim() else null,
+            overrideEndTime = if (type == ExceptionType.OVERRIDE) overrideEndTime?.trim() else null,
+            overrideResponsiblePerson = if (type == ExceptionType.OVERRIDE) overrideResponsiblePerson?.trim() else null,
+            overrideNotes = overrideNotes?.trim()
+        )
+
+        val childName = snap.children.firstOrNull { it.id == childId }?.nickname ?: "孩子"
+        val feedback = if (type == ExceptionType.SKIP) {
+            "已跳过 $childName 在 $date 的本次安排（其他孩子与后续周不受影响）"
+        } else {
+            "已单独调整 $childName 在 $date 的本次安排（其他孩子与后续周不受影响）"
+        }
+
+        if (cur.persisted.syncBackendMode == SyncBackendMode.LOCAL_DEMO) {
+            val nextExceptions = snap.exceptions.filterNot {
+                it.taskId == taskId && it.childId == childId && it.exceptionDate == date
+            } + ex
+            persistAndPublish(
+                cur.persisted.copy(localDemoSnapshot = snap.copy(exceptions = nextExceptions)),
+                status = feedback
+            )
+            return null
+        }
+
+        runCloudMutation(feedback) { session ->
+            syncClient.upsertException(session, ex.copy(familyId = session.familyId))
+        }
+        return null
+    }
+
+    fun clearSingleOccurrenceException(taskId: String, childId: String, date: String): String? {
+        val cur = _uiState.value
+        if (!cur.permissions.canEditSchedule) return "当前为儿童只读模式，无法恢复默认安排"
+        val snap = cur.activeSnapshot
+        val target = snap.exceptions.firstOrNull {
+            it.taskId == taskId && it.childId == childId && it.exceptionDate == date
+        } ?: return null
+
+        if (cur.persisted.syncBackendMode == SyncBackendMode.LOCAL_DEMO) {
+            persistAndPublish(
+                cur.persisted.copy(
+                    localDemoSnapshot = snap.copy(exceptions = snap.exceptions.filterNot { it.id == target.id })
+                ),
+                status = "已恢复本次默认安排"
+            )
+            return null
+        }
+
+        runCloudMutation("已同步恢复本次默认安排") { session ->
+            syncClient.deleteException(session, target.id)
+        }
+        return null
+    }
+
+    fun resetLocalDemoData() {
+        val cur = _uiState.value
+        if (!cur.permissions.canManageFamilyAndPin) return
+        val freshDemo = LocalDemoSeed.createSampleSnapshot(cur.selectedDate)
+        persistAndPublish(
+            cur.persisted.copy(
+                syncBackendMode = SyncBackendMode.LOCAL_DEMO,
+                selectedChildFilterId = null,
+                localDemoSnapshot = freshDemo
+            ),
+            status = "已重置本地体验示例数据"
+        )
+    }
+
+    // ---- Supabase 云端配置、注册登录、邀请码绑定与实时同步 ----
+
+    fun switchToLocalDemoMode() {
+        syncClient.disconnectRealtime()
+        val cur = _uiState.value.persisted
+        persistAndPublish(
+            cur.copy(
+                syncBackendMode = SyncBackendMode.LOCAL_DEMO,
+                deviceViewMode = DeviceViewMode.PARENT_MODE,
+                lockedChildIdOnParentDevice = null
+            ),
+            realtimeConnected = false,
+            status = "已切换至本地体验模式"
+        )
+    }
+
+    fun saveSupabaseEndpoint(url: String, anonKey: String): String? {
+        val cleanUrl = url.trim().removeSuffix("/")
+        val cleanKey = anonKey.trim()
+        if (!cleanUrl.startsWith("https://") && !cleanUrl.startsWith("http://")) {
+            return "Supabase Project URL 需以 https:// 开头"
+        }
+        if (cleanKey.length < 20) {
+            return "请粘贴完整的 Supabase anon public 密钥"
+        }
+        val cur = _uiState.value.persisted
+        val updatedSession = cur.cloudSession.copy(
+            supabaseUrl = cleanUrl,
+            supabaseAnonKey = cleanKey
+        )
+        persistAndPublish(
+            cur.copy(cloudSession = updatedSession),
+            status = "已保存 Supabase 连接参数，请继续注册或登录账号"
+        )
+        return null
+    }
+
+    fun authenticateSupabase(email: String, password: String, isSignUp: Boolean) {
+        val curSession = _uiState.value.persisted.cloudSession
+        if (!curSession.isConfigured) {
+            postError("请先填写并保存 Supabase Project URL 与 Anon Key")
+            return
+        }
+        if (email.trim().isBlank() || password.length < 6) {
+            postError("请输入有效邮箱，且登录密码不少于 6 位")
+            return
+        }
+        _uiState.value = _uiState.value.copy(isSyncing = true, errorBanner = null)
+        scope.launch {
+            runCatching {
+                val tokens = if (isSignUp) {
+                    syncClient.signUpWithEmail(
+                        curSession.supabaseUrl,
+                        curSession.supabaseAnonKey,
+                        email,
+                        password
+                    )
+                } else {
+                    syncClient.signInWithEmail(
+                        curSession.supabaseUrl,
+                        curSession.supabaseAnonKey,
+                        email,
+                        password
+                    )
+                }
+                val authedSession = curSession.copy(
+                    accessToken = tokens.accessToken,
+                    refreshToken = tokens.refreshToken,
+                    userId = tokens.userId,
+                    userEmail = tokens.userEmail,
+                    familyId = "",
+                    boundChildId = null
+                )
+                val existingMembership = syncClient.fetchExistingMembership(authedSession)
+                if (existingMembership != null) {
+                    val joinedSession = authedSession.copy(
+                        familyId = existingMembership.familyId,
+                        accountRole = existingMembership.role,
+                        boundChildId = existingMembership.boundChildId
+                    )
+                    val remoteSnap = syncClient.fetchFamilySnapshot(joinedSession)
+                    val nextPersisted = _uiState.value.persisted.copy(
+                        syncBackendMode = SyncBackendMode.SUPABASE_CLOUD,
+                        deviceViewMode = DeviceViewMode.PARENT_MODE,
+                        lockedChildIdOnParentDevice = null,
+                        cloudSession = joinedSession,
+                        cloudCachedSnapshot = remoteSnap
+                    )
+                    persistAndPublish(
+                        nextPersisted,
+                        isSyncing = false,
+                        status = "登录成功，已同步家庭「${remoteSnap.family.name}」（${joinedSession.accountRole.label}）"
+                    )
+                    startRealtimeAndRefresh()
+                } else {
+                    val nextPersisted = _uiState.value.persisted.copy(cloudSession = authedSession)
+                    persistAndPublish(
+                        nextPersisted,
+                        isSyncing = false,
+                        status = "账号已登录！请创建新家庭，或输入家长/儿童邀请码加入家庭。"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.value = _uiState.value.copy(
+                    isSyncing = false,
+                    errorBanner = err.message ?: "账号验证失败"
+                )
+            }
+        }
+    }
+
+    fun createCloudFamily(familyName: String, displayName: String) {
+        val curSession = _uiState.value.persisted.cloudSession
+        if (!curSession.isAuthenticated) {
+            postError("请先登录账号后再创建家庭")
+            return
+        }
+        _uiState.value = _uiState.value.copy(isSyncing = true, errorBanner = null)
+        scope.launch {
+            runCatching {
+                val membership = syncClient.createFamilyWithParent(curSession, familyName, displayName)
+                val joinedSession = curSession.copy(
+                    familyId = membership.familyId,
+                    accountRole = membership.role,
+                    boundChildId = null
+                )
+                val starterChild = ChildProfile(
+                    id = UUID.randomUUID().toString(),
+                    familyId = membership.familyId,
+                    nickname = "宝贝",
+                    colorHex = "#2563EB",
+                    childInviteCode = generateInviteCode("KD"),
+                    sortOrder = 0
+                )
+                syncClient.upsertChild(joinedSession, starterChild)
+                val remoteSnap = syncClient.fetchFamilySnapshot(joinedSession)
+                val nextPersisted = _uiState.value.persisted.copy(
+                    syncBackendMode = SyncBackendMode.SUPABASE_CLOUD,
+                    deviceViewMode = DeviceViewMode.PARENT_MODE,
+                    lockedChildIdOnParentDevice = null,
+                    cloudSession = joinedSession,
+                    cloudCachedSnapshot = remoteSnap
+                )
+                persistAndPublish(
+                    nextPersisted,
+                    isSyncing = false,
+                    status = "家庭「${remoteSnap.family.name}」创建成功！家长邀请码：${remoteSnap.family.parentInviteCode}"
+                )
+                startRealtimeAndRefresh()
+            }.onFailure { err ->
+                _uiState.value = _uiState.value.copy(
+                    isSyncing = false,
+                    errorBanner = err.message ?: "创建家庭失败"
+                )
+            }
+        }
+    }
+
+    fun joinCloudFamilyByInvite(inviteCode: String, displayName: String) {
+        val curSession = _uiState.value.persisted.cloudSession
+        if (!curSession.isAuthenticated) {
+            postError("请先登录账号后再输入邀请码")
+            return
+        }
+        if (inviteCode.trim().isBlank()) {
+            postError("请输入家长邀请码（PR-...）或儿童邀请码（KD-...）")
+            return
+        }
+        _uiState.value = _uiState.value.copy(isSyncing = true, errorBanner = null)
+        scope.launch {
+            runCatching {
+                val membership = syncClient.joinFamilyByInviteCode(curSession, inviteCode, displayName)
+                val joinedSession = curSession.copy(
+                    familyId = membership.familyId,
+                    accountRole = membership.role,
+                    boundChildId = membership.boundChildId
+                )
+                val remoteSnap = syncClient.fetchFamilySnapshot(joinedSession)
+                val nextPersisted = _uiState.value.persisted.copy(
+                    syncBackendMode = SyncBackendMode.SUPABASE_CLOUD,
+                    deviceViewMode = DeviceViewMode.PARENT_MODE,
+                    lockedChildIdOnParentDevice = null,
+                    cloudSession = joinedSession,
+                    cloudCachedSnapshot = remoteSnap
+                )
+                persistAndPublish(
+                    nextPersisted,
+                    forceTab = TopDestination.TIMETABLE,
+                    isSyncing = false,
+                    status = "成功加入「${remoteSnap.family.name}」，当前身份：${joinedSession.accountRole.label}"
+                )
+                startRealtimeAndRefresh()
+            }.onFailure { err ->
+                _uiState.value = _uiState.value.copy(
+                    isSyncing = false,
+                    errorBanner = err.message ?: "加入家庭失败"
+                )
+            }
+        }
+    }
+
+    fun refreshCloudNow() {
+        val cur = _uiState.value.persisted
+        if (!cur.cloudSession.hasJoinedFamily) {
+            postError("当前尚未加入云端家庭")
+            return
+        }
+        _uiState.value = _uiState.value.copy(isSyncing = true, errorBanner = null)
+        scope.launch {
+            runCatching {
+                val activeSession = fetchWithAutoRefresh(cur.cloudSession) { session ->
+                    session to syncClient.fetchFamilySnapshot(session)
+                }
+                val nextPersisted = _uiState.value.persisted.copy(
+                    syncBackendMode = SyncBackendMode.SUPABASE_CLOUD,
+                    cloudSession = activeSession.first,
+                    cloudCachedSnapshot = activeSession.second
+                )
+                persistAndPublish(
+                    nextPersisted,
+                    isSyncing = false,
+                    status = "已拉取最新云端时间表"
+                )
+            }.onFailure { err ->
+                _uiState.value = _uiState.value.copy(
+                    isSyncing = false,
+                    errorBanner = "离线缓存已保留；云端刷新失败：${err.message}"
+                )
+            }
+        }
+    }
+
+    fun signOutCloudAccount() {
+        syncClient.disconnectRealtime()
+        val cur = _uiState.value.persisted
+        val clearedSession = cur.cloudSession.copy(
+            accessToken = "",
+            refreshToken = "",
+            userId = "",
+            userEmail = "",
+            familyId = "",
+            boundChildId = null
+        )
+        persistAndPublish(
+            cur.copy(
+                syncBackendMode = SyncBackendMode.LOCAL_DEMO,
+                deviceViewMode = DeviceViewMode.PARENT_MODE,
+                lockedChildIdOnParentDevice = null,
+                cloudSession = clearedSession
+            ),
+            realtimeConnected = false,
+            status = "已退出云端账号并切回本地体验模式"
+        )
+    }
+
+    // ---- 内部同步与状态协调 ----
+
+    private fun startRealtimeAndRefresh() {
+        val session = _uiState.value.persisted.cloudSession
+        if (!session.hasJoinedFamily) return
+
+        syncClient.connectRealtime(
+            session = session,
+            onConnectionState = { connected ->
+                _uiState.value = _uiState.value.copy(realtimeConnected = connected)
+            },
+            onRemoteChange = {
+                scope.launch {
+                    runCatching {
+                        val current = _uiState.value.persisted
+                        if (current.syncBackendMode == SyncBackendMode.SUPABASE_CLOUD && current.cloudSession.hasJoinedFamily) {
+                            val snap = syncClient.fetchFamilySnapshot(current.cloudSession)
+                            persistAndPublish(current.copy(cloudCachedSnapshot = snap))
+                        }
+                    }
+                }
+            }
+        )
+
+        scope.launch {
+            runCatching {
+                val (freshSession, snap) = fetchWithAutoRefresh(session) { s ->
+                    s to syncClient.fetchFamilySnapshot(s)
+                }
+                val current = _uiState.value.persisted
+                persistAndPublish(
+                    current.copy(
+                        cloudSession = freshSession,
+                        cloudCachedSnapshot = snap
+                    )
+                )
+            }
+        }
+    }
+
+    private fun runCloudMutation(successStatus: String, block: (CloudSession) -> Unit) {
+        val curSession = _uiState.value.persisted.cloudSession
+        if (!curSession.hasJoinedFamily) {
+            postError("尚未连接云端家庭")
+            return
+        }
+        _uiState.value = _uiState.value.copy(isSyncing = true, errorBanner = null)
+        scope.launch {
+            runCatching {
+                val (validSession, freshSnapshot) = fetchWithAutoRefresh(curSession) { s ->
+                    block(s)
+                    s to syncClient.fetchFamilySnapshot(s)
+                }
+                val latest = _uiState.value.persisted
+                persistAndPublish(
+                    latest.copy(
+                        cloudSession = validSession,
+                        cloudCachedSnapshot = freshSnapshot
+                    ),
+                    isSyncing = false,
+                    status = successStatus
+                )
+            }.onFailure { err ->
+                _uiState.value = _uiState.value.copy(
+                    isSyncing = false,
+                    errorBanner = err.message ?: "云端同步保存失败"
+                )
+            }
+        }
+    }
+
+    private fun <T> fetchWithAutoRefresh(session: CloudSession, action: (CloudSession) -> T): T {
+        return try {
+            action(session)
+        } catch (firstErr: Exception) {
+            if (session.refreshToken.isNotBlank()) {
+                val refreshed = syncClient.refreshSession(session)
+                action(refreshed)
+            } else {
+                throw firstErr
+            }
+        }
+    }
+
+    private fun persistAndPublish(
+        nextPersisted: PersistedAppState,
+        forceTab: TopDestination? = null,
+        realtimeConnected: Boolean = _uiState.value.realtimeConnected,
+        isSyncing: Boolean = _uiState.value.isSyncing,
+        status: String? = _uiState.value.statusBanner
+    ) {
+        stateStore.save(nextPersisted)
+        val prev = _uiState.value
+        val resolvedPerms = PinAndPermissionManager.resolvePermissions(nextPersisted)
+        val safeTab = when {
+            forceTab != null -> forceTab
+            prev.currentTab == TopDestination.FAMILY && !resolvedPerms.canManageFamilyAndPin -> TopDestination.TIMETABLE
+            else -> prev.currentTab
+        }
+        _uiState.value = buildUiState(
+            persisted = nextPersisted,
+            selectedDate = prev.selectedDate,
+            currentTab = safeTab,
+            calendarViewType = prev.calendarViewType,
+            showAll24HoursInDayView = prev.showAll24HoursInDayView,
+            useGridInPhoneWeekView = prev.useGridInPhoneWeekView,
+            realtimeConnected = realtimeConnected,
+            isSyncing = isSyncing,
+            statusBanner = status,
+            errorBanner = null
+        )
+    }
+
+    private fun postError(msg: String) {
+        _uiState.value = _uiState.value.copy(errorBanner = msg, statusBanner = null)
+    }
+
+    private fun buildUiState(
+        persisted: PersistedAppState,
+        selectedDate: LocalDate,
+        currentTab: TopDestination = TopDestination.TIMETABLE,
+        calendarViewType: CalendarViewType = CalendarViewType.WEEK,
+        showAll24HoursInDayView: Boolean = false,
+        useGridInPhoneWeekView: Boolean = true,
+        realtimeConnected: Boolean = false,
+        isSyncing: Boolean = false,
+        statusBanner: String? = null,
+        errorBanner: String? = null
+    ): TimetableUiState {
+        val activeSnap = if (persisted.syncBackendMode == SyncBackendMode.SUPABASE_CLOUD) {
+            persisted.cloudCachedSnapshot ?: persisted.localDemoSnapshot
+        } else {
+            persisted.localDemoSnapshot
+        }
+        val perms = PinAndPermissionManager.resolvePermissions(persisted)
+        return TimetableUiState(
+            persisted = persisted,
+            activeSnapshot = activeSnap,
+            permissions = perms,
+            currentTab = currentTab,
+            calendarViewType = calendarViewType,
+            selectedDate = selectedDate,
+            showAll24HoursInDayView = showAll24HoursInDayView,
+            useGridInPhoneWeekView = useGridInPhoneWeekView,
+            realtimeConnected = realtimeConnected,
+            isSyncing = isSyncing,
+            statusBanner = statusBanner,
+            errorBanner = errorBanner
+        )
+    }
+
+    private fun generateInviteCode(prefix: String): String {
+        val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        val sb = StringBuilder(prefix.uppercase()).append('-')
+        repeat(6) {
+            sb.append(alphabet[inviteRandom.nextInt(alphabet.length)])
+        }
+        return sb.toString()
+    }
+}

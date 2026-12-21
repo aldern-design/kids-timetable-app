@@ -1,0 +1,138 @@
+package com.kidstimetable.app.domain
+
+import com.kidstimetable.app.model.PresetPalette
+import com.kidstimetable.app.model.ScheduleTask
+import com.kidstimetable.app.model.ScheduleType
+import com.kidstimetable.app.model.TimeDisplayFormat
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.YearMonth
+
+object TimeFormatter {
+    private val time24Regex = Regex("^([01]\\d|2[0-3]):([0-5]\\d)$")
+    private val isoDateRegex = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+
+    fun isValidTime24(value: String): Boolean = time24Regex.matches(value.trim())
+
+    fun isValidIsoDate(value: String): Boolean {
+        val trimmed = value.trim()
+        if (!isoDateRegex.matches(trimmed)) return false
+        return runCatching { LocalDate.parse(trimmed) }.isSuccess
+    }
+
+    fun normalizeTime24(hour: Int, minute: Int): String {
+        val h = hour.coerceIn(0, 23)
+        val m = minute.coerceIn(0, 59)
+        return "%02d:%02d".format(h, m)
+    }
+
+    fun isValidTimeRange(startTime: String, endTime: String): Boolean {
+        if (!isValidTime24(startTime) || !isValidTime24(endTime)) return false
+        return parseMinutes(startTime) < parseMinutes(endTime)
+    }
+
+    fun parseMinutes(hhMm: String): Int {
+        val match = time24Regex.matchEntire(hhMm.trim()) ?: return -1
+        val hour = match.groupValues[1].toInt()
+        val minute = match.groupValues[2].toInt()
+        return hour * 60 + minute
+    }
+
+    /**
+     * 将内部保存的 24 小时制 HH:mm 转换为用户偏好的显示格式，绝不改动底层数据。
+     * 24小时制示例：07:30、18:00、00:05
+     * 12小时制示例：上午 7:30、下午 6:00、上午 12:05、下午 12:00
+     */
+    fun formatTime(hhMm: String, format: TimeDisplayFormat): String {
+        val match = time24Regex.matchEntire(hhMm.trim()) ?: return hhMm
+        val hour24 = match.groupValues[1].toInt()
+        val minuteStr = match.groupValues[2]
+
+        return when (format) {
+            TimeDisplayFormat.HOUR_24 -> "%02d:%s".format(hour24, minuteStr)
+            TimeDisplayFormat.HOUR_12 -> {
+                val period = if (hour24 < 12) "上午" else "下午"
+                val hour12 = when {
+                    hour24 == 0 -> 12
+                    hour24 > 12 -> hour24 - 12
+                    else -> hour24
+                }
+                "$period $hour12:$minuteStr"
+            }
+        }
+    }
+
+    fun formatHourSlot(hour24: Int, format: TimeDisplayFormat): String {
+        val h = hour24.coerceIn(0, 23)
+        return formatTime("%02d:00".format(h), format)
+    }
+
+    fun formatRange(startTime: String, endTime: String, format: TimeDisplayFormat): String {
+        return "${formatTime(startTime, format)} - ${formatTime(endTime, format)}"
+    }
+
+    fun mondayOfWeek(date: LocalDate): LocalDate = date.with(DayOfWeek.MONDAY)
+
+    fun weekDates(anchorDate: LocalDate): List<LocalDate> {
+        val monday = mondayOfWeek(anchorDate)
+        return (0L..6L).map { monday.plusDays(it) }
+    }
+
+    fun monthGridDates(yearMonth: YearMonth): List<LocalDate> {
+        val firstOfMonth = yearMonth.atDay(1)
+        val gridStart = firstOfMonth.with(DayOfWeek.MONDAY)
+        val lastOfMonth = yearMonth.atEndOfMonth()
+        val lastWeekSunday = if (lastOfMonth.dayOfWeek == DayOfWeek.SUNDAY) {
+            lastOfMonth
+        } else {
+            lastOfMonth.plusWeeks(1).with(DayOfWeek.SUNDAY)
+        }
+        val dates = mutableListOf<LocalDate>()
+        var cursor = gridStart
+        while (!cursor.isAfter(lastWeekSunday)) {
+            dates.add(cursor)
+            cursor = cursor.plusDays(1)
+        }
+        return dates
+    }
+
+    fun weekdayChinese(dayOfWeekValue: Int): String {
+        return PresetPalette.weekdayLabels[dayOfWeekValue] ?: "周一"
+    }
+
+    fun formatChineseDate(date: LocalDate): String {
+        return "${date.year}年${date.monthValue}月${date.dayOfMonth}日 ${weekdayChinese(date.dayOfWeek.value)}"
+    }
+
+    fun formatChineseWeekRange(anchorDate: LocalDate): String {
+        val dates = weekDates(anchorDate)
+        val start = dates.first()
+        val end = dates.last()
+        return "${start.monthValue}月${start.dayOfMonth}日 - ${end.monthValue}月${end.dayOfMonth}日"
+    }
+
+    fun formatChineseMonth(yearMonth: YearMonth): String {
+        return "${yearMonth.year}年${yearMonth.monthValue}月"
+    }
+
+    fun describeScheduleRule(task: ScheduleTask): String {
+        return when (task.scheduleType) {
+            ScheduleType.SINGLE_DATE -> "单次日期：${task.singleDate ?: "未指定"}"
+            ScheduleType.WEEKLY -> {
+                val sorted = task.daysOfWeek.sorted()
+                val base = when {
+                    sorted == listOf(1, 2, 3, 4, 5, 6, 7) -> "每天（周一至周日）"
+                    sorted == listOf(1, 2, 3, 4, 5) -> "工作日（周一至周五）"
+                    sorted == listOf(6, 7) -> "周末（周六、周日）"
+                    sorted.isEmpty() -> "未选择重复星期"
+                    else -> "每" + sorted.joinToString("、") { weekdayChinese(it) }
+                }
+                val bounds = buildList {
+                    if (!task.startDate.isNullOrBlank()) add("自 ${task.startDate}")
+                    if (!task.endDate.isNullOrBlank()) add("至 ${task.endDate}")
+                }.joinToString(" ")
+                if (bounds.isBlank()) base else "$base（$bounds）"
+            }
+        }
+    }
+}
