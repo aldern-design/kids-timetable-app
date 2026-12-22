@@ -12,6 +12,7 @@ import java.time.YearMonth
 
 object TimeFormatter {
     private val time24Regex = Regex("^([01]\\d|2[0-3]):([0-5]\\d)$")
+    private val flexibleTimeRegex = Regex("^(\\d{1,2}):(\\d{1,2})(?::\\d{1,2}(?:\\.\\d+)?)?$")
     private val isoDateRegex = Regex("^\\d{4}-\\d{2}-\\d{2}$")
 
     fun isValidTime24(value: String): Boolean = time24Regex.matches(value.trim())
@@ -28,13 +29,28 @@ object TimeFormatter {
         return "%02d:%02d".format(h, m)
     }
 
+    /**
+     * 规范化各种合法时间字符串（如 "16:30"、"8:05"、"09:15:00"、"00:00"）为标准 "HH:mm"，
+     * 绝不会把有效非零时间误重置为 "00:00"；仅在空值或无法解析时返回 fallback。
+     */
+    fun normalizeHhMm(raw: String?, fallback: String = "08:00"): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return fallback
+        val match = flexibleTimeRegex.matchEntire(trimmed) ?: return fallback
+        val h = match.groupValues[1].toIntOrNull() ?: return fallback
+        val m = match.groupValues[2].toIntOrNull() ?: return fallback
+        if (h !in 0..23 || m !in 0..59) return fallback
+        return normalizeTime24(h, m)
+    }
+
     fun isValidTimeRange(startTime: String, endTime: String): Boolean {
         if (!isValidTime24(startTime) || !isValidTime24(endTime)) return false
         return parseMinutes(startTime) < parseMinutes(endTime)
     }
 
     fun parseMinutes(hhMm: String): Int {
-        val match = time24Regex.matchEntire(hhMm.trim()) ?: return -1
+        val normalized = normalizeHhMm(hhMm, "")
+        val match = time24Regex.matchEntire(normalized) ?: return -1
         val hour = match.groupValues[1].toInt()
         val minute = match.groupValues[2].toInt()
         return hour * 60 + minute
@@ -46,7 +62,8 @@ object TimeFormatter {
      * 12小时制示例：上午 7:30、下午 6:00、上午 12:05、下午 12:00
      */
     fun formatTime(hhMm: String, format: TimeDisplayFormat): String {
-        val match = time24Regex.matchEntire(hhMm.trim()) ?: return hhMm
+        val normalized = normalizeHhMm(hhMm, "")
+        val match = time24Regex.matchEntire(normalized) ?: return hhMm
         val hour24 = match.groupValues[1].toInt()
         val minuteStr = match.groupValues[2]
 
@@ -79,7 +96,8 @@ object TimeFormatter {
      * - 12小时制：16:00 -> "下午4点整"，16:30 -> "下午4点30分"，08:05 -> "上午8点05分"
      */
     fun formatSpokenTime(hhMm: String, format: TimeDisplayFormat): String {
-        val match = time24Regex.matchEntire(hhMm.trim()) ?: return hhMm
+        val normalized = normalizeHhMm(hhMm, "")
+        val match = time24Regex.matchEntire(normalized) ?: return hhMm
         val hour24 = match.groupValues[1].toInt()
         val minute = match.groupValues[2].toInt()
         val minutePart = when {

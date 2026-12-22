@@ -13,6 +13,7 @@ import com.kidstimetable.app.model.DeviceViewMode
 import com.kidstimetable.app.model.ExceptionType
 import com.kidstimetable.app.model.ExpandedOccurrence
 import com.kidstimetable.app.model.FamilySnapshot
+import com.kidstimetable.app.model.LocalTaskV12Meta
 import com.kidstimetable.app.model.PersistedAppState
 import com.kidstimetable.app.model.ScheduleTask
 import com.kidstimetable.app.model.ScheduleType
@@ -380,7 +381,9 @@ class TimetableController(
         if (!cur.permissions.canEditSchedule) return "当前为儿童只读模式，仅家长可编辑日程"
         if (draft.title.trim().isBlank()) return "请填写日程名称"
         if (draft.childIds.isEmpty()) return "请至少勾选一位孩子"
-        if (!TimeFormatter.isValidTimeRange(draft.startTime, draft.endTime)) {
+        val normStart = TimeFormatter.normalizeHhMm(draft.startTime, "")
+        val normEnd = TimeFormatter.normalizeHhMm(draft.endTime, "")
+        if (!TimeFormatter.isValidTimeRange(normStart, normEnd)) {
             return "请设置有效的开始与结束时间（格式 HH:mm，且结束时间晚于开始时间）"
         }
         when (draft.scheduleType) {
@@ -412,7 +415,12 @@ class TimetableController(
             if (draft.scheduleType == ScheduleType.WEEKLY && draft.daysOfWeek.size >= 2) {
                 draft.dayTimeOverrides
                     .filterKeys { it in draft.daysOfWeek }
-                    .mapValues { (_, slot) -> DayTimeSlot(slot.startTime.trim(), slot.endTime.trim()) }
+                    .mapValues { (_, slot) ->
+                        DayTimeSlot(
+                            TimeFormatter.normalizeHhMm(slot.startTime, normStart),
+                            TimeFormatter.normalizeHhMm(slot.endTime, normEnd)
+                        )
+                    }
             } else {
                 emptyMap()
             }
@@ -424,6 +432,8 @@ class TimetableController(
             id = draft.id.ifBlank { UUID.randomUUID().toString() },
             familyId = snap.family.id,
             title = draft.title.trim(),
+            startTime = normStart,
+            endTime = normEnd,
             responsiblePerson = draft.responsiblePerson.trim(),
             notes = draft.notes.trim(),
             singleDate = if (draft.scheduleType == ScheduleType.SINGLE_DATE) draft.singleDate?.trim() else null,
@@ -434,6 +444,25 @@ class TimetableController(
             alertMinutesBefore = cleanAlertMinutes,
             voiceReadoutEnabled = cleanVoiceReadout
         )
+        val updatedMeta = cur.persisted.localTaskV12Meta + (
+            normalized.id to LocalTaskV12Meta(
+                dayTimeOverrides = normalized.dayTimeOverrides,
+                alertMinutesBefore = normalized.alertMinutesBefore,
+                voiceReadoutEnabled = normalized.voiceReadoutEnabled
+            )
+        )
+
+        // 若单次日程本身被重新编辑了起止时间，清理同日期旧的时间覆盖例外以免遮盖新时间
+        val staleSingleDateOverrides = if (normalized.scheduleType == ScheduleType.SINGLE_DATE) {
+            snap.exceptions.filter {
+                it.taskId == normalized.id &&
+                    it.exceptionDate == normalized.singleDate &&
+                    it.type == ExceptionType.OVERRIDE &&
+                    (!it.overrideStartTime.isNullOrBlank() || !it.overrideEndTime.isNullOrBlank())
+            }
+        } else {
+            emptyList()
+        }
 
         if (cur.persisted.syncBackendMode == SyncBackendMode.LOCAL_DEMO) {
             val exists = snap.tasks.any { it.id == normalized.id }
@@ -442,19 +471,44 @@ class TimetableController(
             } else {
                 snap.tasks + normalized
             }
-            val validExceptions = snap.exceptions.filterNot {
-                it.taskId == normalized.id && it.childId !in normalized.childIds
-            }
+            val validExceptions = snap.exceptions
+                .filterNot { it.taskId == normalized.id && it.childId !in normalized.childIds }
+                .mapNotNull { ex ->
+                    if (staleSingleDateOverrides.any { it.id == ex.id }) {
+                        if (ex.overrideResponsiblePerson.isNullOrBlank() && ex.overrideNotes.isNullOrBlank()) {
+                            null
+                        } else {
+                            ex.copy(overrideStartTime = null, overrideEndTime = null)
+                        }
+                    } else {
+                        ex
+                    }
+                }
             persistAndPublish(
                 cur.persisted.copy(
-                    localDemoSnapshot = snap.copy(tasks = nextTasks, exceptions = validExceptions)
+                    localDemoSnapshot = snap.copy(tasks = nextTasks, exceptions = validExceptions),
+                    localTaskV12Meta = updatedMeta
                 ),
                 status = "已保存日程：${normalized.title}"
             )
             return null
         }
 
+        val preCloudPersisted = cur.persisted.copy(localTaskV12Meta = updatedMeta)
+        stateStore.save(preCloudPersisted)
+        _uiState.value = _uiState.value.copy(persisted = preCloudPersisted)
+
         runCloudMutation("已同步日程：${normalized.title}") { session ->
+            for (ex in staleSingleDateOverrides) {
+                if (ex.overrideResponsiblePerson.isNullOrBlank() && ex.overrideNotes.isNullOrBlank()) {
+                    syncClient.deleteException(session, ex.id)
+                } else {
+                    syncClient.upsertException(
+                        session,
+                        ex.copy(familyId = session.familyId, overrideStartTime = null, overrideEndTime = null)
+                    )
+                }
+            }
             syncClient.upsertTask(session, normalized.copy(familyId = session.familyId))
         }
         return null
@@ -463,6 +517,7 @@ class TimetableController(
     fun deleteScheduleTask(taskId: String): String? {
         val cur = _uiState.value
         if (!cur.permissions.canEditSchedule) return "当前为儿童只读模式，无法删除日程"
+        val updatedMeta = cur.persisted.localTaskV12Meta - taskId
 
         if (cur.persisted.syncBackendMode == SyncBackendMode.LOCAL_DEMO) {
             val snap = cur.persisted.localDemoSnapshot
@@ -471,12 +526,17 @@ class TimetableController(
                     localDemoSnapshot = snap.copy(
                         tasks = snap.tasks.filterNot { it.id == taskId },
                         exceptions = snap.exceptions.filterNot { it.taskId == taskId }
-                    )
+                    ),
+                    localTaskV12Meta = updatedMeta
                 ),
                 status = "已删除该日程任务"
             )
             return null
         }
+
+        val preCloudPersisted = cur.persisted.copy(localTaskV12Meta = updatedMeta)
+        stateStore.save(preCloudPersisted)
+        _uiState.value = _uiState.value.copy(persisted = preCloudPersisted)
 
         runCloudMutation("已从云端删除该日程任务") { session ->
             syncClient.deleteTask(session, taskId)
@@ -603,6 +663,13 @@ class TimetableController(
         } else {
             AlertAndDragHelper.applyWeeklyWeekdayTimeChange(rawTask, dow, newStartTime, newEndTime)
         }
+        val updatedMeta = cur.persisted.localTaskV12Meta + (
+            updatedTask.id to LocalTaskV12Meta(
+                dayTimeOverrides = updatedTask.dayTimeOverrides,
+                alertMinutesBefore = updatedTask.alertMinutesBefore,
+                voiceReadoutEnabled = updatedTask.voiceReadoutEnabled
+            )
+        )
         val existingOverride = snap.exceptions.firstOrNull {
             it.taskId == occurrence.taskId &&
                 it.childId == occurrence.childId &&
@@ -624,12 +691,17 @@ class TimetableController(
             }
             persistAndPublish(
                 cur.persisted.copy(
-                    localDemoSnapshot = snap.copy(tasks = nextTasks, exceptions = nextExceptions)
+                    localDemoSnapshot = snap.copy(tasks = nextTasks, exceptions = nextExceptions),
+                    localTaskV12Meta = updatedMeta
                 ),
                 status = statusMsg
             )
             return null
         }
+
+        val preCloudPersisted = cur.persisted.copy(localTaskV12Meta = updatedMeta)
+        stateStore.save(preCloudPersisted)
+        _uiState.value = _uiState.value.copy(persisted = preCloudPersisted)
 
         runCloudMutation(statusMsg) { session ->
             if (existingOverride != null) {
@@ -734,7 +806,10 @@ class TimetableController(
                         accountRole = existingMembership.role,
                         boundChildId = existingMembership.boundChildId
                     )
-                    val remoteSnap = syncClient.fetchFamilySnapshot(joinedSession)
+                    val remoteSnap = syncClient.fetchFamilySnapshot(
+                        joinedSession,
+                        _uiState.value.persisted.localTaskV12Meta
+                    )
                     val nextPersisted = _uiState.value.persisted.copy(
                         syncBackendMode = SyncBackendMode.SUPABASE_CLOUD,
                         deviceViewMode = DeviceViewMode.PARENT_MODE,
@@ -789,7 +864,10 @@ class TimetableController(
                     sortOrder = 0
                 )
                 syncClient.upsertChild(joinedSession, starterChild)
-                val remoteSnap = syncClient.fetchFamilySnapshot(joinedSession)
+                val remoteSnap = syncClient.fetchFamilySnapshot(
+                    joinedSession,
+                    _uiState.value.persisted.localTaskV12Meta
+                )
                 val nextPersisted = _uiState.value.persisted.copy(
                     syncBackendMode = SyncBackendMode.SUPABASE_CLOUD,
                     deviceViewMode = DeviceViewMode.PARENT_MODE,
@@ -831,7 +909,10 @@ class TimetableController(
                     accountRole = membership.role,
                     boundChildId = membership.boundChildId
                 )
-                val remoteSnap = syncClient.fetchFamilySnapshot(joinedSession)
+                val remoteSnap = syncClient.fetchFamilySnapshot(
+                    joinedSession,
+                    _uiState.value.persisted.localTaskV12Meta
+                )
                 val nextPersisted = _uiState.value.persisted.copy(
                     syncBackendMode = SyncBackendMode.SUPABASE_CLOUD,
                     deviceViewMode = DeviceViewMode.PARENT_MODE,
@@ -865,7 +946,10 @@ class TimetableController(
         scope.launch {
             runCatching {
                 val activeSession = fetchWithAutoRefresh(cur.cloudSession) { session ->
-                    session to syncClient.fetchFamilySnapshot(session)
+                    session to syncClient.fetchFamilySnapshot(
+                        session,
+                        _uiState.value.persisted.localTaskV12Meta
+                    )
                 }
                 val nextPersisted = _uiState.value.persisted.copy(
                     syncBackendMode = SyncBackendMode.SUPABASE_CLOUD,
@@ -925,7 +1009,10 @@ class TimetableController(
                     runCatching {
                         val current = _uiState.value.persisted
                         if (current.syncBackendMode == SyncBackendMode.SUPABASE_CLOUD && current.cloudSession.hasJoinedFamily) {
-                            val snap = syncClient.fetchFamilySnapshot(current.cloudSession)
+                            val snap = syncClient.fetchFamilySnapshot(
+                                current.cloudSession,
+                                current.localTaskV12Meta
+                            )
                             persistAndPublish(current.copy(cloudCachedSnapshot = snap))
                         }
                     }
@@ -936,7 +1023,10 @@ class TimetableController(
         scope.launch {
             runCatching {
                 val (freshSession, snap) = fetchWithAutoRefresh(session) { s ->
-                    s to syncClient.fetchFamilySnapshot(s)
+                    s to syncClient.fetchFamilySnapshot(
+                        s,
+                        _uiState.value.persisted.localTaskV12Meta
+                    )
                 }
                 val current = _uiState.value.persisted
                 persistAndPublish(
@@ -960,7 +1050,10 @@ class TimetableController(
             runCatching {
                 val (validSession, freshSnapshot) = fetchWithAutoRefresh(curSession) { s ->
                     block(s)
-                    s to syncClient.fetchFamilySnapshot(s)
+                    s to syncClient.fetchFamilySnapshot(
+                        s,
+                        _uiState.value.persisted.localTaskV12Meta
+                    )
                 }
                 val latest = _uiState.value.persisted
                 persistAndPublish(

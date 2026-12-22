@@ -173,6 +173,12 @@ data class PinGuardState(
         get() = pinSalt.isNotBlank() && pinHash.isNotBlank()
 }
 
+data class LocalTaskV12Meta(
+    val dayTimeOverrides: Map<Int, DayTimeSlot> = emptyMap(),
+    val alertMinutesBefore: Int? = null,
+    val voiceReadoutEnabled: Boolean = false
+)
+
 data class PersistedAppState(
     val syncBackendMode: SyncBackendMode = SyncBackendMode.LOCAL_DEMO,
     val timeDisplayFormat: TimeDisplayFormat = TimeDisplayFormat.HOUR_24,
@@ -184,7 +190,8 @@ data class PersistedAppState(
     val pinGuard: PinGuardState = PinGuardState(),
     val cloudSession: CloudSession = CloudSession(),
     val localDemoSnapshot: FamilySnapshot,
-    val cloudCachedSnapshot: FamilySnapshot? = null
+    val cloudCachedSnapshot: FamilySnapshot? = null,
+    val localTaskV12Meta: Map<String, LocalTaskV12Meta> = emptyMap()
 )
 
 object PresetPalette {

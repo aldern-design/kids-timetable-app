@@ -6,6 +6,7 @@ import com.kidstimetable.app.model.ChildProfile
 import com.kidstimetable.app.model.CloudSession
 import com.kidstimetable.app.model.Family
 import com.kidstimetable.app.model.FamilySnapshot
+import com.kidstimetable.app.model.LocalTaskV12Meta
 import com.kidstimetable.app.model.ScheduleTask
 import com.kidstimetable.app.model.TaskException
 import okhttp3.MediaType.Companion.toMediaType
@@ -190,7 +191,10 @@ class SupabaseSyncClient(
 
     // ---- 3. 全量家庭快照拉取与增删改 ----
 
-    fun fetchFamilySnapshot(session: CloudSession): FamilySnapshot {
+    fun fetchFamilySnapshot(
+        session: CloudSession,
+        localTaskMetaFallback: Map<String, LocalTaskV12Meta> = emptyMap()
+    ): FamilySnapshot {
         require(session.hasJoinedFamily) { "尚未绑定家庭，请先创建家庭或输入邀请码加入" }
         val base = normalizeBaseUrl(session.supabaseUrl)
         val fid = urlEncode(session.familyId)
@@ -233,7 +237,9 @@ class SupabaseSyncClient(
         return FamilySnapshot(
             family = safeFamily,
             children = (0 until childrenArr.length()).map { JsonCodec.decodeChildRow(childrenArr.getJSONObject(it)) },
-            tasks = (0 until tasksArr.length()).map { JsonCodec.decodeTaskRow(tasksArr.getJSONObject(it)) },
+            tasks = (0 until tasksArr.length()).map {
+                JsonCodec.decodeTaskRow(tasksArr.getJSONObject(it), localTaskMetaFallback)
+            },
             exceptions = (0 until exceptionsArr.length()).map { JsonCodec.decodeExceptionRow(exceptionsArr.getJSONObject(it)) },
             lastSyncedLabel = "云端已同步 $stamp"
         )

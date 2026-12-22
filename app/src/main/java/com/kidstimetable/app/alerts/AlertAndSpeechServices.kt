@@ -1,6 +1,7 @@
 package com.kidstimetable.app.alerts
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -17,6 +18,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -39,6 +41,71 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
+
+data class InAppAlertNotice(
+    val id: String,
+    val childName: String,
+    val title: String,
+    val startTime: String,
+    val endTime: String,
+    val leadMinutes: Int
+)
+
+/**
+ * 持久化记录最近 48 小时已触发过的提醒去重键，防止系统广播与前台准点巡检重复播报，
+ * 同时避免同分钟内刚刚保存或已响过的提醒重复触发。
+ */
+object FiredAlertLedger {
+    private const val PREFS_FIRED = "kids_timetable_fired_alerts"
+    private const val RETENTION_MS = 48L * 3_600_000L
+
+    @Synchronized
+    fun getFiredKeys(context: Context, nowMs: Long = System.currentTimeMillis()): Set<String> {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_FIRED, Context.MODE_PRIVATE)
+        val all = prefs.all
+        if (all.isEmpty()) return emptySet()
+
+        val active = mutableSetOf<String>()
+        val expired = mutableListOf<String>()
+        for ((k, v) in all) {
+            val ts = (v as? Number)?.toLong() ?: 0L
+            if (nowMs - ts <= RETENTION_MS) {
+                active.add(k)
+            } else {
+                expired.add(k)
+            }
+        }
+        if (expired.isNotEmpty()) {
+            val editor = prefs.edit()
+            expired.forEach { editor.remove(it) }
+            editor.apply()
+        }
+        return active
+    }
+
+    @Synchronized
+    fun tryMarkFired(
+        context: Context,
+        dedupKey: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (dedupKey.isBlank()) return true
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_FIRED, Context.MODE_PRIVATE)
+        val existingTs = prefs.getLong(dedupKey, -1L)
+        if (existingTs > 0L && nowMs - existingTs <= RETENTION_MS) {
+            return false
+        }
+        val editor = prefs.edit()
+        for ((k, v) in prefs.all) {
+            val ts = (v as? Number)?.toLong() ?: 0L
+            if (nowMs - ts > RETENTION_MS) {
+                editor.remove(k)
+            }
+        }
+        editor.putLong(dedupKey, nowMs).apply()
+        return true
+    }
+}
 
 sealed interface TtsUiState {
     data object Idle : TtsUiState
@@ -65,6 +132,12 @@ object ChineseTtsSpeaker {
         val useNetworkSynthesis: Boolean
     )
 
+    private data class QueuedAlarmSpeech(
+        val appContext: Context,
+        val text: String,
+        val onComplete: ((Boolean) -> Unit)?
+    )
+
     private val chineseLocaleCandidates: List<Locale> = listOf(
         Locale.SIMPLIFIED_CHINESE,
         Locale.forLanguageTag("cmn-Hans-CN"),
@@ -88,6 +161,8 @@ object ChineseTtsSpeaker {
     private var requestGeneration: Long = 0L
     private var activeCompletion: ((Boolean) -> Unit)? = null
     private var activeFocusCleanup: (() -> Unit)? = null
+    private var activeRequestIsAlarm: Boolean = false
+    private val alarmQueue = ArrayDeque<QueuedAlarmSpeech>()
 
     /**
      * 应用启动时后台静默预热中文语音引擎，消除首次点击朗读的冷启动延迟。
@@ -201,24 +276,34 @@ object ChineseTtsSpeaker {
         }
         val appContext = context.applicationContext
         mainHandler.post {
+            // 若多个孩子的准点提醒在同一秒到达，顺序排队播报而不打断前一条语音
+            if (useAlarmStream &&
+                activeRequestIsAlarm &&
+                (_uiState.value is TtsUiState.Initializing || _uiState.value is TtsUiState.Speaking)
+            ) {
+                alarmQueue.addLast(QueuedAlarmSpeech(appContext, clean, onComplete))
+                return@post
+            }
+
             // 手动点击朗读时先检测媒体音量是否为 0，避免“看似已播报但手机静音听不见”
             if (!useAlarmStream && !bypassMuteCheck) {
                 val audioManager = appContext.getSystemService(AudioManager::class.java)
                 val mediaVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 1
                 if (mediaVol <= 0) {
-                    cancelActiveSpeechInternal(notifyFailure = true)
+                    cancelActiveSpeechInternal(treatAsHandled = true)
                     _uiState.value = TtsUiState.MutedVolume(pendingText = clean)
                     onComplete?.invoke(false)
                     return@post
                 }
             }
 
-            cancelActiveSpeechInternal(notifyFailure = true)
+            cancelActiveSpeechInternal(treatAsHandled = true)
             runCatching { warmingTts?.shutdown() }
             warmingTts = null
 
             val gen = ++requestGeneration
             activeCompletion = onComplete
+            activeRequestIsAlarm = useAlarmStream
 
             val labelMap = discoverInstalledEngineLabels(appContext)
             val cached = activeEngine
@@ -315,14 +400,14 @@ object ChineseTtsSpeaker {
 
     fun stop() {
         mainHandler.post {
-            cancelActiveSpeechInternal(notifyFailure = true)
+            cancelActiveSpeechInternal(treatAsHandled = true)
             _uiState.value = TtsUiState.Idle
         }
     }
 
     fun stopAndResetNotice() {
         mainHandler.post {
-            cancelActiveSpeechInternal(notifyFailure = true)
+            cancelActiveSpeechInternal(treatAsHandled = true)
             _uiState.value = TtsUiState.Idle
         }
     }
@@ -356,16 +441,19 @@ object ChineseTtsSpeaker {
         }
     }
 
-    private fun cancelActiveSpeechInternal(notifyFailure: Boolean) {
+    private fun cancelActiveSpeechInternal(treatAsHandled: Boolean) {
         requestGeneration++
+        activeRequestIsAlarm = false
         abandonActiveAudioFocus()
         runCatching { initializingTts?.shutdown() }
         initializingTts = null
         runCatching { activeEngine?.tts?.stop() }
         val cb = activeCompletion
         activeCompletion = null
-        if (notifyFailure) {
-            cb?.invoke(false)
+        cb?.invoke(treatAsHandled)
+        while (alarmQueue.isNotEmpty()) {
+            val queued = alarmQueue.removeFirst()
+            queued.onComplete?.invoke(treatAsHandled)
         }
     }
 
@@ -602,7 +690,7 @@ object ChineseTtsSpeaker {
                         abandonActiveAudioFocus()
                         if (gen == requestGeneration) {
                             _uiState.value = TtsUiState.Idle
-                            finishActiveRequest(gen, false)
+                            finishActiveRequest(gen, true)
                         }
                     }
                 }
@@ -637,9 +725,21 @@ object ChineseTtsSpeaker {
 
     private fun finishActiveRequest(gen: Long, success: Boolean) {
         if (gen != requestGeneration) return
+        activeRequestIsAlarm = false
         val cb = activeCompletion
         activeCompletion = null
         cb?.invoke(success)
+
+        if (alarmQueue.isNotEmpty()) {
+            val next = alarmQueue.removeFirst()
+            speak(
+                context = next.appContext,
+                text = next.text,
+                useAlarmStream = true,
+                bypassMuteCheck = true,
+                onComplete = next.onComplete
+            )
+        }
     }
 
     private fun requestTransientSpeechFocus(context: Context, audioAttrs: AudioAttributes) {
@@ -765,9 +865,10 @@ object ChineseTtsSpeaker {
 }
 
 object AlarmScheduler {
-    const val CHANNEL_ID = "kids_timetable_alerts_v1"
+    const val CHANNEL_ID = "kids_timetable_alerts_v2"
     const val ACTION_TASK_ALERT = "com.kidstimetable.app.ACTION_TASK_ALERT"
 
+    const val EXTRA_DEDUP_KEY = "extra_dedup_key"
     const val EXTRA_TITLE = "extra_title"
     const val EXTRA_CHILD_NAME = "extra_child_name"
     const val EXTRA_START_TIME = "extra_start_time"
@@ -782,15 +883,35 @@ object AlarmScheduler {
     private const val PREFS_NAME = "kids_timetable_alarm_codes"
     private const val KEY_SCHEDULED_CODES = "scheduled_codes"
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val _inAppAlertBanner = MutableStateFlow<InAppAlertNotice?>(null)
+    val inAppAlertBanner: StateFlow<InAppAlertNotice?> = _inAppAlertBanner.asStateFlow()
+
+    fun dismissInAppBanner() {
+        _inAppAlertBanner.value = null
+    }
+
+    fun getFiredAlertKeys(context: Context): Set<String> =
+        FiredAlertLedger.getFiredKeys(context)
+
     fun ensureNotificationChannel(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+        val soundAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ALARM)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "儿童日程提醒",
+            "儿童日程准点提醒",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "按设定提前时间提醒孩子日程并支持中文语音朗读"
+            description = "在日程开始时或设定提前时间准点提醒，并支持中文语音播报"
             enableVibration(true)
+            if (soundUri != null) {
+                setSound(soundUri, soundAttrs)
+            }
         }
         manager.createNotificationChannel(channel)
     }
@@ -813,10 +934,20 @@ object AlarmScheduler {
         ensureNotificationChannel(appCtx)
         val alarmManager = appCtx.getSystemService(AlarmManager::class.java) ?: return
         val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val firedKeys = FiredAlertLedger.getFiredKeys(appCtx)
 
-        // 1. 清除旧闹钟，避免已删除或修改时间的旧任务误响
+        // 1. 规划未来 7 天提醒闹钟（自动过滤已触发去重键，并支持同分钟宽限与回退到开始时刻）
+        val upcoming = AlertAndDragHelper.computeUpcomingAlarms(
+            persisted = persisted,
+            snapshot = snapshot,
+            now = LocalDateTime.now(),
+            alreadyFiredKeys = firedKeys
+        )
+        val upcomingCodes = upcoming.map { it.requestCode.toString() }.toSet()
+
+        // 2. 仅取消不再属于最新规划集合的旧闹钟，绝不误删同分钟尚未触发的兄弟闹钟
         val oldCodes = prefs.getStringSet(KEY_SCHEDULED_CODES, emptySet()).orEmpty()
-        for (codeStr in oldCodes) {
+        for (codeStr in (oldCodes - upcomingCodes)) {
             val code = codeStr.toIntOrNull() ?: continue
             val existingPi = buildPendingIntent(
                 appCtx,
@@ -831,12 +962,6 @@ object AlarmScheduler {
             }
         }
 
-        // 2. 规划未来 7 天提醒闹钟
-        val upcoming = AlertAndDragHelper.computeUpcomingAlarms(
-            persisted = persisted,
-            snapshot = snapshot,
-            now = LocalDateTime.now()
-        )
         if (upcoming.isEmpty()) {
             prefs.edit().putStringSet(KEY_SCHEDULED_CODES, emptySet()).apply()
             return
@@ -851,10 +976,116 @@ object AlarmScheduler {
                 persisted.timeDisplayFormat,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             ) ?: continue
-            scheduleAlarmSafely(alarmManager, planned.triggerEpochMillis, pi)
+            scheduleAlarmSafely(
+                context = appCtx,
+                alarmManager = alarmManager,
+                requestCode = planned.requestCode,
+                triggerEpochMillis = planned.triggerEpochMillis,
+                pi = pi
+            )
             scheduledCodes.add(planned.requestCode.toString())
         }
         prefs.edit().putStringSet(KEY_SCHEDULED_CODES, scheduledCodes).apply()
+    }
+
+    /**
+     * 统一执行提醒触发逻辑（供系统广播闹钟与前台准点巡检共同调用，通过 FiredAlertLedger 严格幂等去重）。
+     */
+    fun dispatchDueAlert(
+        context: Context,
+        persisted: PersistedAppState,
+        snapshot: FamilySnapshot,
+        dedupKey: String,
+        notificationId: Int,
+        childName: String,
+        title: String,
+        startTime: String,
+        endTime: String,
+        responsible: String,
+        notes: String,
+        leadMinutes: Int,
+        voiceEnabled: Boolean,
+        speechText: String,
+        onComplete: (() -> Unit)? = null
+    ) {
+        val appCtx = context.applicationContext
+        if (!persisted.deviceAlertsEnabled || title.isBlank()) {
+            onComplete?.invoke()
+            return
+        }
+        if (dedupKey.isNotBlank() && !FiredAlertLedger.tryMarkFired(appCtx, dedupKey)) {
+            onComplete?.invoke()
+            return
+        }
+
+        // 先写入已触发账本，再同步后续闹钟，确保同分钟其他孩子的待响提醒不会被取消
+        runCatching { syncAlarms(appCtx, persisted, snapshot) }
+
+        _inAppAlertBanner.value = InAppAlertNotice(
+            id = dedupKey.ifBlank { UUID.randomUUID().toString() },
+            childName = childName,
+            title = title,
+            startTime = startTime,
+            endTime = endTime,
+            leadMinutes = leadMinutes
+        )
+
+        postAlertNotification(
+            context = appCtx,
+            notificationId = notificationId,
+            childName = childName,
+            title = title,
+            startTime = startTime,
+            endTime = endTime,
+            leadMinutes = leadMinutes,
+            responsible = responsible,
+            notes = notes
+        )
+
+        val powerManager = appCtx.getSystemService(PowerManager::class.java)
+        val wakeLock = runCatching {
+            powerManager?.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "KidsTimetableApp:TaskAlertWakeLock"
+            )?.apply {
+                setReferenceCounted(false)
+                acquire(15_000L)
+            }
+        }.getOrNull()
+
+        val completed = AtomicBoolean(false)
+        fun releaseAndFinish() {
+            if (completed.compareAndSet(false, true)) {
+                runCatching {
+                    if (wakeLock?.isHeld == true) {
+                        wakeLock.release()
+                    }
+                }
+                onComplete?.invoke()
+            }
+        }
+
+        if (voiceEnabled && persisted.deviceVoiceReadoutEnabled && speechText.isNotBlank()) {
+            ChineseTtsSpeaker.speak(
+                context = appCtx,
+                text = speechText,
+                useAlarmStream = true,
+                bypassMuteCheck = true
+            ) { spokenOk ->
+                if (!spokenOk) {
+                    playAlertChime(appCtx, durationMs = 2_600L) {
+                        releaseAndFinish()
+                    }
+                } else {
+                    releaseAndFinish()
+                }
+            }
+        } else {
+            // 未勾选语音朗读时仍播放柔和闹钟提示音，确保息屏或通知权限受限时准点有声提醒
+            playAlertChime(appCtx, durationMs = 2_400L) {
+                releaseAndFinish()
+            }
+        }
     }
 
     internal fun activeSnapshotOf(persisted: PersistedAppState): FamilySnapshot {
@@ -876,13 +1107,14 @@ object AlarmScheduler {
             action = ACTION_TASK_ALERT
             if (planned != null) {
                 val occ = planned.occurrence
+                putExtra(EXTRA_DEDUP_KEY, planned.dedupKey)
                 putExtra(EXTRA_TITLE, occ.title)
                 putExtra(EXTRA_CHILD_NAME, occ.childNickname)
                 putExtra(EXTRA_START_TIME, occ.startTime)
                 putExtra(EXTRA_END_TIME, occ.endTime)
                 putExtra(EXTRA_RESPONSIBLE, occ.responsiblePerson)
                 putExtra(EXTRA_NOTES, occ.notes)
-                putExtra(EXTRA_LEAD_MINUTES, occ.alertMinutesBefore ?: 0)
+                putExtra(EXTRA_LEAD_MINUTES, planned.effectiveLeadMinutes)
                 putExtra(EXTRA_VOICE_ENABLED, occ.voiceReadoutEnabled)
                 putExtra(
                     EXTRA_SPEECH_TEXT,
@@ -898,110 +1130,52 @@ object AlarmScheduler {
         return PendingIntent.getBroadcast(context, requestCode, intent, flags)
     }
 
+    @SuppressLint("MissingPermission", "ScheduleExactAlarm")
     private fun scheduleAlarmSafely(
+        context: Context,
         alarmManager: AlarmManager,
+        requestCode: Int,
         triggerEpochMillis: Long,
         pi: PendingIntent
     ) {
-        try {
-            val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                alarmManager.canScheduleExactAlarms()
-            } else {
+        val showIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val showPi = PendingIntent.getActivity(
+            context,
+            requestCode,
+            showIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            alarmManager.canScheduleExactAlarms()
+        } else {
+            true
+        }
+        if (canExact) {
+            val scheduledClock = runCatching {
+                alarmManager.setAlarmClock(
+                    AlarmManager.AlarmClockInfo(triggerEpochMillis, showPi),
+                    pi
+                )
                 true
-            }
-            if (canExact) {
+            }.getOrDefault(false)
+            if (scheduledClock) return
+
+            val scheduledExact = runCatching {
                 alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerEpochMillis, pi)
-            } else {
-                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerEpochMillis, pi)
-            }
-        } catch (_: SecurityException) {
+                true
+            }.getOrDefault(false)
+            if (scheduledExact) return
+        }
+        runCatching {
             alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerEpochMillis, pi)
         }
     }
-}
 
-class BootRescheduleReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent?) {
-        val action = intent?.action ?: return
-        if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-            runCatching { AlarmScheduler.loadAndSyncAlarms(context) }
-        }
-    }
-}
-
-class TaskAlertReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action != AlarmScheduler.ACTION_TASK_ALERT) return
-
-        val store = JsonStateStore(File(context.filesDir, "kids_timetable_state.json"))
-        val persisted = store.loadOrDefault()
-        val snapshot = AlarmScheduler.activeSnapshotOf(persisted)
-
-        // 触发后顺带滚动补齐后续新闹钟
-        runCatching { AlarmScheduler.syncAlarms(context, persisted, snapshot) }
-
-        if (!persisted.deviceAlertsEnabled) return
-
-        val title = intent.getStringExtra(AlarmScheduler.EXTRA_TITLE).orEmpty()
-        if (title.isBlank()) return
-        val childName = intent.getStringExtra(AlarmScheduler.EXTRA_CHILD_NAME).orEmpty()
-        val startTime = intent.getStringExtra(AlarmScheduler.EXTRA_START_TIME).orEmpty()
-        val endTime = intent.getStringExtra(AlarmScheduler.EXTRA_END_TIME).orEmpty()
-        val responsible = intent.getStringExtra(AlarmScheduler.EXTRA_RESPONSIBLE).orEmpty()
-        val notes = intent.getStringExtra(AlarmScheduler.EXTRA_NOTES).orEmpty()
-        val leadMinutes = intent.getIntExtra(AlarmScheduler.EXTRA_LEAD_MINUTES, 0)
-        val voiceEnabled = intent.getBooleanExtra(AlarmScheduler.EXTRA_VOICE_ENABLED, false)
-        val speechText = intent.getStringExtra(AlarmScheduler.EXTRA_SPEECH_TEXT).orEmpty()
-        val notificationId = intent.getIntExtra(AlarmScheduler.EXTRA_NOTIFICATION_ID, 20001)
-
-        postAlertNotification(
-            context = context,
-            notificationId = notificationId,
-            childName = childName,
-            title = title,
-            startTime = startTime,
-            endTime = endTime,
-            leadMinutes = leadMinutes,
-            responsible = responsible,
-            notes = notes
-        )
-
-        if (voiceEnabled && persisted.deviceVoiceReadoutEnabled && speechText.isNotBlank()) {
-            val pendingResult = goAsync()
-            val finished = AtomicBoolean(false)
-            val mainHandler = Handler(Looper.getMainLooper())
-            val safetyRelease = Runnable {
-                if (finished.compareAndSet(false, true)) {
-                    runCatching { pendingResult.finish() }
-                }
-            }
-            mainHandler.postDelayed(safetyRelease, 9_200L)
-            ChineseTtsSpeaker.speak(
-                context = context,
-                text = speechText,
-                useAlarmStream = true,
-                bypassMuteCheck = true
-            ) { spokenOk ->
-                if (!spokenOk) {
-                    playFallbackAlarmTone(context, mainHandler) {
-                        mainHandler.removeCallbacks(safetyRelease)
-                        if (finished.compareAndSet(false, true)) {
-                            runCatching { pendingResult.finish() }
-                        }
-                    }
-                } else {
-                    mainHandler.removeCallbacks(safetyRelease)
-                    if (finished.compareAndSet(false, true)) {
-                        runCatching { pendingResult.finish() }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun playFallbackAlarmTone(
+    private fun playAlertChime(
         context: Context,
-        mainHandler: Handler,
+        durationMs: Long,
         onDone: () -> Unit
     ) {
         val played = runCatching {
@@ -1020,7 +1194,7 @@ class TaskAlertReceiver : BroadcastReceiver() {
                 mainHandler.postDelayed({
                     runCatching { if (ringtone.isPlaying) ringtone.stop() }
                     onDone()
-                }, 2_200L)
+                }, durationMs)
                 true
             } else {
                 false
@@ -1049,7 +1223,7 @@ class TaskAlertReceiver : BroadcastReceiver() {
         ) {
             return
         }
-        AlarmScheduler.ensureNotificationChannel(context)
+        ensureNotificationChannel(context)
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
 
         val openIntent = Intent(context, MainActivity::class.java).apply {
@@ -1069,17 +1243,82 @@ class TaskAlertReceiver : BroadcastReceiver() {
             if (notes.isNotBlank()) add("备注：$notes")
         }.joinToString("\n")
 
-        val notification = NotificationCompat.Builder(context, AlarmScheduler.CHANNEL_ID)
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentTitle("$childName · $title")
             .setContentText(bodyLines)
             .setStyle(NotificationCompat.BigTextStyle().bigText(bodyLines))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setAutoCancel(true)
             .setContentIntent(contentPi)
             .build()
 
         manager.notify(notificationId, notification)
+    }
+}
+
+class BootRescheduleReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        val action = intent?.action ?: return
+        if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            runCatching { AlarmScheduler.loadAndSyncAlarms(context) }
+        }
+    }
+}
+
+class TaskAlertReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        if (intent?.action != AlarmScheduler.ACTION_TASK_ALERT) return
+
+        val store = JsonStateStore(File(context.filesDir, "kids_timetable_state.json"))
+        val persisted = store.loadOrDefault()
+        val snapshot = AlarmScheduler.activeSnapshotOf(persisted)
+
+        val dedupKey = intent.getStringExtra(AlarmScheduler.EXTRA_DEDUP_KEY).orEmpty()
+        val title = intent.getStringExtra(AlarmScheduler.EXTRA_TITLE).orEmpty()
+        if (title.isBlank()) return
+        val childName = intent.getStringExtra(AlarmScheduler.EXTRA_CHILD_NAME).orEmpty()
+        val startTime = intent.getStringExtra(AlarmScheduler.EXTRA_START_TIME).orEmpty()
+        val endTime = intent.getStringExtra(AlarmScheduler.EXTRA_END_TIME).orEmpty()
+        val responsible = intent.getStringExtra(AlarmScheduler.EXTRA_RESPONSIBLE).orEmpty()
+        val notes = intent.getStringExtra(AlarmScheduler.EXTRA_NOTES).orEmpty()
+        val leadMinutes = intent.getIntExtra(AlarmScheduler.EXTRA_LEAD_MINUTES, 0)
+        val voiceEnabled = intent.getBooleanExtra(AlarmScheduler.EXTRA_VOICE_ENABLED, false)
+        val speechText = intent.getStringExtra(AlarmScheduler.EXTRA_SPEECH_TEXT).orEmpty()
+        val notificationId = intent.getIntExtra(AlarmScheduler.EXTRA_NOTIFICATION_ID, 20001)
+
+        val pendingResult = goAsync()
+        val finished = AtomicBoolean(false)
+        val mainHandler = Handler(Looper.getMainLooper())
+        val safetyRelease = Runnable {
+            if (finished.compareAndSet(false, true)) {
+                runCatching { pendingResult.finish() }
+            }
+        }
+        mainHandler.postDelayed(safetyRelease, 9_500L)
+
+        AlarmScheduler.dispatchDueAlert(
+            context = context,
+            persisted = persisted,
+            snapshot = snapshot,
+            dedupKey = dedupKey,
+            notificationId = notificationId,
+            childName = childName,
+            title = title,
+            startTime = startTime,
+            endTime = endTime,
+            responsible = responsible,
+            notes = notes,
+            leadMinutes = leadMinutes,
+            voiceEnabled = voiceEnabled,
+            speechText = speechText,
+            onComplete = {
+                mainHandler.removeCallbacks(safetyRelease)
+                if (finished.compareAndSet(false, true)) {
+                    runCatching { pendingResult.finish() }
+                }
+            }
+        )
     }
 }

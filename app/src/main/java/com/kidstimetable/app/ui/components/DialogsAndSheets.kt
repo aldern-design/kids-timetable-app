@@ -1,5 +1,6 @@
 package com.kidstimetable.app.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -8,10 +9,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,6 +40,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -73,43 +79,98 @@ fun TaskEditorDialog(
     children: List<ChildProfile>,
     defaultDate: LocalDate,
     timeFormat: TimeDisplayFormat,
+    editingOccurrence: ExpandedOccurrence? = null,
     onDismiss: () -> Unit,
     onSave: (ScheduleTask) -> String?
 ) {
-    var title by remember { mutableStateOf(initialTask?.title.orEmpty()) }
-    var selectedChildIds by remember {
+    val editorKey = remember(initialTask, editingOccurrence, defaultDate) {
+        "${initialTask?.hashCode() ?: "new"}_${editingOccurrence?.hashCode() ?: "none"}_$defaultDate"
+    }
+
+    val initialResolvedStart = remember(editorKey) {
+        when {
+            initialTask == null -> "16:00"
+            initialTask.scheduleType == ScheduleType.SINGLE_DATE &&
+                editingOccurrence != null &&
+                editingOccurrence.isOverridden ->
+                TimeFormatter.normalizeHhMm(
+                    editingOccurrence.startTime,
+                    TimeFormatter.normalizeHhMm(initialTask.startTime, "16:00")
+                )
+            initialTask.scheduleType == ScheduleType.WEEKLY && initialTask.daysOfWeek.size == 1 -> {
+                val onlyDow = initialTask.daysOfWeek.first()
+                val slot = initialTask.dayTimeOverrides[onlyDow]
+                TimeFormatter.normalizeHhMm(slot?.startTime ?: initialTask.startTime, "16:00")
+            }
+            else -> TimeFormatter.normalizeHhMm(initialTask.startTime, "16:00")
+        }
+    }
+
+    val initialResolvedEnd = remember(editorKey) {
+        when {
+            initialTask == null -> "17:00"
+            initialTask.scheduleType == ScheduleType.SINGLE_DATE &&
+                editingOccurrence != null &&
+                editingOccurrence.isOverridden ->
+                TimeFormatter.normalizeHhMm(
+                    editingOccurrence.endTime,
+                    TimeFormatter.normalizeHhMm(initialTask.endTime, "17:00")
+                )
+            initialTask.scheduleType == ScheduleType.WEEKLY && initialTask.daysOfWeek.size == 1 -> {
+                val onlyDow = initialTask.daysOfWeek.first()
+                val slot = initialTask.dayTimeOverrides[onlyDow]
+                TimeFormatter.normalizeHhMm(slot?.endTime ?: initialTask.endTime, "17:00")
+            }
+            else -> TimeFormatter.normalizeHhMm(initialTask.endTime, "17:00")
+        }
+    }
+
+    var title by remember(editorKey) { mutableStateOf(initialTask?.title.orEmpty()) }
+    var selectedChildIds by remember(editorKey) {
         mutableStateOf(
             initialTask?.childIds?.toSet()
                 ?: children.firstOrNull()?.let { setOf(it.id) }.orEmpty()
         )
     }
-    var startTime by remember { mutableStateOf(initialTask?.startTime ?: "16:00") }
-    var endTime by remember { mutableStateOf(initialTask?.endTime ?: "17:00") }
-    var scheduleType by remember { mutableStateOf(initialTask?.scheduleType ?: ScheduleType.WEEKLY) }
-    var selectedDays by remember {
+    var startTime by remember(editorKey) { mutableStateOf(initialResolvedStart) }
+    var endTime by remember(editorKey) { mutableStateOf(initialResolvedEnd) }
+    var scheduleType by remember(editorKey) { mutableStateOf(initialTask?.scheduleType ?: ScheduleType.WEEKLY) }
+    var selectedDays by remember(editorKey) {
         mutableStateOf(
             initialTask?.daysOfWeek?.takeIf { it.isNotEmpty() }
                 ?: setOf(defaultDate.dayOfWeek.value)
         )
     }
-    var usePerDayTimes by remember {
+    var usePerDayTimes by remember(editorKey) {
         mutableStateOf(initialTask?.dayTimeOverrides?.isNotEmpty() == true)
     }
-    var dayTimeOverrides by remember {
-        mutableStateOf(initialTask?.dayTimeOverrides.orEmpty())
+    var dayTimeOverrides by remember(editorKey) {
+        mutableStateOf(
+            initialTask?.dayTimeOverrides?.mapValues { (_, slot) ->
+                DayTimeSlot(
+                    TimeFormatter.normalizeHhMm(slot.startTime, initialResolvedStart),
+                    TimeFormatter.normalizeHhMm(slot.endTime, initialResolvedEnd)
+                )
+            }.orEmpty()
+        )
     }
-    var singleDate by remember { mutableStateOf(initialTask?.singleDate ?: defaultDate.toString()) }
-    var startDateBound by remember { mutableStateOf(initialTask?.startDate.orEmpty()) }
-    var endDateBound by remember { mutableStateOf(initialTask?.endDate.orEmpty()) }
-    var category by remember { mutableStateOf(initialTask?.category ?: "学习") }
-    var colorHex by remember { mutableStateOf(initialTask?.colorHex ?: "#2563EB") }
-    var responsiblePerson by remember { mutableStateOf(initialTask?.responsiblePerson.orEmpty()) }
-    var notes by remember { mutableStateOf(initialTask?.notes.orEmpty()) }
-    var alertMinutesBefore by remember { mutableStateOf(initialTask?.alertMinutesBefore) }
-    var voiceReadoutEnabled by remember { mutableStateOf(initialTask?.voiceReadoutEnabled ?: false) }
-    var localError by remember { mutableStateOf<String?>(null) }
+    var singleDate by remember(editorKey) { mutableStateOf(initialTask?.singleDate ?: defaultDate.toString()) }
+    var startDateBound by remember(editorKey) { mutableStateOf(initialTask?.startDate.orEmpty()) }
+    var endDateBound by remember(editorKey) { mutableStateOf(initialTask?.endDate.orEmpty()) }
+    var category by remember(editorKey) { mutableStateOf(initialTask?.category ?: "学习") }
+    var colorHex by remember(editorKey) { mutableStateOf(initialTask?.colorHex ?: "#2563EB") }
+    var responsiblePerson by remember(editorKey) { mutableStateOf(initialTask?.responsiblePerson.orEmpty()) }
+    var notes by remember(editorKey) { mutableStateOf(initialTask?.notes.orEmpty()) }
+    // 新建日程默认开启“准点提醒 + 中文语音朗读”；编辑已有日程时严格保留原任务的保存设置
+    var alertMinutesBefore by remember(editorKey) {
+        mutableStateOf(if (initialTask == null) 0 else initialTask.alertMinutesBefore)
+    }
+    var voiceReadoutEnabled by remember(editorKey) {
+        mutableStateOf(if (initialTask == null) true else initialTask.voiceReadoutEnabled)
+    }
+    var localError by remember(editorKey) { mutableStateOf<String?>(null) }
 
-    val hasInitialOptional = remember(initialTask) {
+    val hasInitialOptional = remember(editorKey) {
         initialTask != null && (
             initialTask.category != "学习" ||
                 initialTask.responsiblePerson.isNotBlank() ||
@@ -118,14 +179,14 @@ fun TaskEditorDialog(
                 !initialTask.endDate.isNullOrBlank()
             )
     }
-    var showOptionalFields by remember { mutableStateOf(hasInitialOptional) }
+    var showOptionalFields by remember(editorKey) { mutableStateOf(hasInitialOptional) }
 
-    var showChildrenPicker by remember { mutableStateOf(false) }
-    var showWeekdaysPicker by remember { mutableStateOf(false) }
-    var repeatTypeMenuOpen by remember { mutableStateOf(false) }
-    var alertMenuOpen by remember { mutableStateOf(false) }
-    var categoryMenuOpen by remember { mutableStateOf(false) }
-    var activeDateTarget by remember { mutableStateOf<DatePickerTarget?>(null) }
+    var showChildrenPicker by remember(editorKey) { mutableStateOf(false) }
+    var showWeekdaysPicker by remember(editorKey) { mutableStateOf(false) }
+    var repeatTypeMenuOpen by remember(editorKey) { mutableStateOf(false) }
+    var alertMenuOpen by remember(editorKey) { mutableStateOf(false) }
+    var categoryMenuOpen by remember(editorKey) { mutableStateOf(false) }
+    var activeDateTarget by remember(editorKey) { mutableStateOf<DatePickerTarget?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -258,35 +319,33 @@ fun TaskEditorDialog(
 
                 // 4b. 多天重复时支持“每天不同起止时间”
                 if (scheduleType == ScheduleType.WEEKLY && selectedDays.size >= 2) {
+                    val onTogglePerDay: (Boolean) -> Unit = { next ->
+                        usePerDayTimes = next
+                        if (next) {
+                            val seeded = dayTimeOverrides.toMutableMap()
+                            selectedDays.forEach { dow ->
+                                seeded.putIfAbsent(dow, DayTimeSlot(startTime, endTime))
+                            }
+                            dayTimeOverrides = seeded
+                        } else {
+                            val firstSelectedSlot = selectedDays.sorted()
+                                .firstNotNullOfOrNull { dayTimeOverrides[it] }
+                            if (firstSelectedSlot != null) {
+                                startTime = firstSelectedSlot.startTime
+                                endTime = firstSelectedSlot.endTime
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable {
-                                val next = !usePerDayTimes
-                                usePerDayTimes = next
-                                if (next) {
-                                    val seeded = dayTimeOverrides.toMutableMap()
-                                    selectedDays.forEach { dow ->
-                                        seeded.putIfAbsent(dow, DayTimeSlot(startTime, endTime))
-                                    }
-                                    dayTimeOverrides = seeded
-                                }
-                            }
+                            .clickable { onTogglePerDay(!usePerDayTimes) }
                             .padding(vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Checkbox(
                             checked = usePerDayTimes,
-                            onCheckedChange = { next ->
-                                usePerDayTimes = next
-                                if (next) {
-                                    val seeded = dayTimeOverrides.toMutableMap()
-                                    selectedDays.forEach { dow ->
-                                        seeded.putIfAbsent(dow, DayTimeSlot(startTime, endTime))
-                                    }
-                                    dayTimeOverrides = seeded
-                                }
-                            }
+                            onCheckedChange = onTogglePerDay
                         )
                         Text("按星期分别设置时间（不同天不同时段）", fontSize = 13.sp)
                     }
@@ -369,8 +428,13 @@ fun TaskEditorDialog(
                                 },
                                 onClick = {
                                     alertMenuOpen = false
+                                    val wasDisabled = alertMinutesBefore == null
                                     alertMinutesBefore = mins
-                                    if (mins == null) voiceReadoutEnabled = false
+                                    if (mins == null) {
+                                        voiceReadoutEnabled = false
+                                    } else if (wasDisabled) {
+                                        voiceReadoutEnabled = true
+                                    }
                                 }
                             )
                         }
@@ -587,11 +651,19 @@ fun TaskEditorDialog(
             onConfirm = { pickedDays ->
                 selectedDays = pickedDays
                 if (usePerDayTimes) {
-                    val synced = dayTimeOverrides.toMutableMap()
-                    pickedDays.forEach { dow ->
-                        synced.putIfAbsent(dow, DayTimeSlot(startTime, endTime))
+                    if (pickedDays.size == 1) {
+                        val onlySlot = dayTimeOverrides[pickedDays.first()]
+                        if (onlySlot != null) {
+                            startTime = onlySlot.startTime
+                            endTime = onlySlot.endTime
+                        }
+                    } else {
+                        val synced = dayTimeOverrides.toMutableMap()
+                        pickedDays.forEach { dow ->
+                            synced.putIfAbsent(dow, DayTimeSlot(startTime, endTime))
+                        }
+                        dayTimeOverrides = synced.filterKeys { it in pickedDays }
                     }
-                    dayTimeOverrides = synced.filterKeys { it in pickedDays }
                 }
                 localError = null
                 showWeekdaysPicker = false
@@ -811,89 +883,283 @@ fun TimeSlotDropdownField(
     onSelectTime: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var menuOpen by remember { mutableStateOf(false) }
-    var showCustomDialog by remember { mutableStateOf(false) }
-    val slots = remember { TimeFormatter.timeSlotOptions(15) }
+    val safeHhMm = TimeFormatter.normalizeHhMm(hhMm, "08:00")
+    var pickerOpen by remember { mutableStateOf(false) }
 
     Box(modifier = modifier) {
         SelectorBoxField(
             label = label,
-            value = TimeFormatter.formatTime(hhMm, timeFormat),
-            onClick = { menuOpen = true },
+            value = TimeFormatter.formatTime(safeHhMm, timeFormat),
+            onClick = { pickerOpen = true },
             modifier = Modifier.fillMaxWidth()
         )
-        DropdownMenu(
-            expanded = menuOpen,
-            onDismissRequest = { menuOpen = false },
-            modifier = Modifier.heightIn(max = 280.dp)
-        ) {
-            DropdownMenuItem(
-                text = { Text("自定义时间 (HH:mm)...", color = MaterialTheme.colorScheme.primary) },
-                onClick = {
-                    menuOpen = false
-                    showCustomDialog = true
-                }
-            )
-            HorizontalDivider()
-            slots.forEach { slot ->
-                val selected = slot == hhMm
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            text = if (selected) "✓ ${TimeFormatter.formatTime(slot, timeFormat)}"
-                            else TimeFormatter.formatTime(slot, timeFormat),
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
-                        )
-                    },
-                    onClick = {
-                        menuOpen = false
-                        onSelectTime(slot)
-                    }
-                )
-            }
-        }
     }
 
-    if (showCustomDialog) {
-        var customInput by remember { mutableStateOf(hhMm) }
-        var err by remember { mutableStateOf<String?>(null) }
-        AlertDialog(
-            onDismissRequest = { showCustomDialog = false },
-            title = { Text(label, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (err != null) {
-                        Text(err!!, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+    if (pickerOpen) {
+        TimePickerSelectorDialog(
+            title = label,
+            initialHhMm = safeHhMm,
+            timeFormat = timeFormat,
+            onConfirm = { chosen ->
+                pickerOpen = false
+                onSelectTime(chosen)
+            },
+            onDismiss = { pickerOpen = false }
+        )
+    }
+}
+
+@Composable
+private fun TimePickerSelectorDialog(
+    title: String,
+    initialHhMm: String,
+    timeFormat: TimeDisplayFormat,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val normalizedInitial = TimeFormatter.normalizeHhMm(initialHhMm, "08:00")
+    val initialTotalMinutes = TimeFormatter.parseMinutes(normalizedInitial).coerceIn(0, 23 * 60 + 59)
+    val initialHour = initialTotalMinutes / 60
+    val initialMinute = initialTotalMinutes % 60
+
+    var selectedHour by remember(normalizedInitial) { mutableIntStateOf(initialHour) }
+    var selectedMinute by remember(normalizedInitial) { mutableIntStateOf(initialMinute) }
+    var manualMode by remember(normalizedInitial) { mutableStateOf(false) }
+    var manualInput by remember(normalizedInitial) { mutableStateOf(normalizedInitial) }
+    var err by remember(normalizedInitial) { mutableStateOf<String?>(null) }
+
+    val hours = remember { (0..23).toList() }
+    val minuteOptions = remember(initialMinute) {
+        ((0..55 step 5).toList() + listOf(59, initialMinute)).distinct().sorted()
+    }
+    val initialMinIndex = remember(minuteOptions, initialMinute) {
+        minuteOptions.indexOf(initialMinute).coerceAtLeast(0)
+    }
+    // 打开时自动滚动定位到任务本身的当前小时与分钟，不再停留在顶部 00:00
+    val hourListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = (initialHour - 2).coerceAtLeast(0)
+    )
+    val minuteListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = (initialMinIndex - 2).coerceAtLeast(0)
+    )
+
+    val previewHhMm = "%02d:%02d".format(selectedHour, selectedMinute)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(title, fontWeight = FontWeight.Bold)
+                TextButton(
+                    onClick = {
+                        err = null
+                        if (!manualMode) {
+                            manualInput = "%02d:%02d".format(selectedHour, selectedMinute)
+                        }
+                        manualMode = !manualMode
                     }
+                ) {
+                    Text(if (manualMode) "返回滚轮选择" else "手动输入", fontSize = 12.sp)
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "当前时间",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = TimeFormatter.formatTime(
+                                if (manualMode && TimeFormatter.isValidTime24(manualInput.trim())) {
+                                    TimeFormatter.normalizeHhMm(manualInput.trim(), previewHhMm)
+                                } else {
+                                    previewHhMm
+                                },
+                                timeFormat
+                            ),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                if (err != null) {
+                    Text(err!!, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                }
+
+                if (manualMode) {
                     OutlinedTextField(
-                        value = customInput,
-                        onValueChange = { customInput = it; err = null },
-                        label = { Text("24小时格式（如 16:05）") },
+                        value = manualInput,
+                        onValueChange = { manualInput = it; err = null },
+                        label = { Text("24小时格式（如 16:30）") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val trimmed = customInput.trim()
-                        if (!TimeFormatter.isValidTime24(trimmed)) {
-                            err = "请输入有效 24 小时时间，如 08:30"
-                        } else {
-                            onSelectTime(trimmed)
-                            showCustomDialog = false
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "小时",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                LazyColumn(
+                                    state = hourListState,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(210.dp)
+                                ) {
+                                    items(hours) { h ->
+                                        val isSelected = h == selectedHour
+                                        val hourText = if (timeFormat == TimeDisplayFormat.HOUR_24) {
+                                            "%02d 时".format(h)
+                                        } else {
+                                            val period = if (h < 12) "上午" else "下午"
+                                            val h12 = when {
+                                                h == 0 -> 12
+                                                h > 12 -> h - 12
+                                                else -> h
+                                            }
+                                            "$period $h12 时"
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(
+                                                    if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                                                    else Color.Transparent
+                                                )
+                                                .clickable { selectedHour = h }
+                                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                                            horizontalArrangement = Arrangement.Center,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = if (isSelected) "✓ $hourText" else hourText,
+                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (isSelected) MaterialTheme.colorScheme.primary
+                                                else MaterialTheme.colorScheme.onSurface,
+                                                fontSize = 14.sp
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "分钟",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                LazyColumn(
+                                    state = minuteListState,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(210.dp)
+                                ) {
+                                    items(minuteOptions) { m ->
+                                        val isSelected = m == selectedMinute
+                                        val minText = "%02d 分".format(m)
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(
+                                                    if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                                                    else Color.Transparent
+                                                )
+                                                .clickable { selectedMinute = m }
+                                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                                            horizontalArrangement = Arrangement.Center,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = if (isSelected) "✓ $minText" else minText,
+                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (isSelected) MaterialTheme.colorScheme.primary
+                                                else MaterialTheme.colorScheme.onSurface,
+                                                fontSize = 14.sp
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                ) {
-                    Text("确定")
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCustomDialog = false }) { Text("取消") }
             }
-        )
-    }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (manualMode) {
+                        val trimmed = manualInput.trim()
+                        if (!TimeFormatter.isValidTime24(trimmed)) {
+                            err = "请输入有效 24 小时时间，如 08:30 或 16:05"
+                        } else {
+                            onConfirm(TimeFormatter.normalizeHhMm(trimmed, previewHhMm))
+                        }
+                    } else {
+                        onConfirm(previewHhMm)
+                    }
+                }
+            ) {
+                Text("确定")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        }
+    )
 }
 
 @Composable
@@ -1048,13 +1314,18 @@ fun OccurrenceDetailAndExceptionDialog(
     onRequestEditWholeSeries: () -> Unit,
     onRequestDeleteWholeSeries: () -> Unit
 ) {
-    var editingSingleOverride by remember { mutableStateOf(false) }
-    var actionMenuOpen by remember { mutableStateOf(false) }
-    var overrideStart by remember { mutableStateOf(occurrence.startTime) }
-    var overrideEnd by remember { mutableStateOf(occurrence.endTime) }
-    var overrideResponsible by remember { mutableStateOf(occurrence.responsiblePerson) }
-    var overrideNotes by remember { mutableStateOf(occurrence.notes) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
+    val occKey = "${occurrence.taskId}|${occurrence.childId}|${occurrence.date}|${occurrence.startTime}|${occurrence.endTime}"
+    var editingSingleOverride by remember(occKey) { mutableStateOf(false) }
+    var actionMenuOpen by remember(occKey) { mutableStateOf(false) }
+    var overrideStart by remember(occKey) {
+        mutableStateOf(TimeFormatter.normalizeHhMm(occurrence.startTime, "08:00"))
+    }
+    var overrideEnd by remember(occKey) {
+        mutableStateOf(TimeFormatter.normalizeHhMm(occurrence.endTime, "09:00"))
+    }
+    var overrideResponsible by remember(occKey) { mutableStateOf(occurrence.responsiblePerson) }
+    var overrideNotes by remember(occKey) { mutableStateOf(occurrence.notes) }
+    var errorMsg by remember(occKey) { mutableStateOf<String?>(null) }
 
     val childColor = parseHexColor(occurrence.childColorHex)
     val isTtsActive = ttsUiState is TtsUiState.Initializing || ttsUiState is TtsUiState.Speaking

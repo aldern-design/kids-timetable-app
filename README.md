@@ -36,7 +36,7 @@
 ## 快速下载与安装 APK
 
 1. **直接从 GitHub 下载安装包（推荐）**：
-   - 方式 A（GitHub Releases 一键下载）：打开仓库右侧 **Releases**（`v1.2.1`），点击下载附件 `KidsTimetableApp-debug.apk`。
+   - 方式 A（GitHub Releases 一键下载）：打开仓库右侧 **Releases**（`v1.2.2`），点击下载附件 `KidsTimetableApp-debug.apk`。
    - 方式 B（仓库目录下载）：进入仓库 [`dist/KidsTimetableApp-debug.apk`](dist/KidsTimetableApp-debug.apk)，点击右上角下载按钮（Download raw file）。
 2. 在 Android 手机或 Android 平板（系统要求 Android 8.0 / API 26 及以上）打开下载好的 `KidsTimetableApp-debug.apk`，允许安装未知来源应用即可直接打开使用（若提示 Google Play Protect 扫描未签名/测试包，选择“仍要安装”即可）。
 

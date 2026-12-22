@@ -1,5 +1,6 @@
 package com.kidstimetable.app.data
 
+import com.kidstimetable.app.domain.TimeFormatter
 import com.kidstimetable.app.model.AccountRole
 import com.kidstimetable.app.model.ChildProfile
 import com.kidstimetable.app.model.CloudSession
@@ -8,6 +9,7 @@ import com.kidstimetable.app.model.DeviceViewMode
 import com.kidstimetable.app.model.ExceptionType
 import com.kidstimetable.app.model.Family
 import com.kidstimetable.app.model.FamilySnapshot
+import com.kidstimetable.app.model.LocalTaskV12Meta
 import com.kidstimetable.app.model.PersistedAppState
 import com.kidstimetable.app.model.PinGuardState
 import com.kidstimetable.app.model.ScheduleTask
@@ -72,12 +74,16 @@ object JsonCodec {
         } else {
             put("cloudCachedSnapshot", JSONObject.NULL)
         }
+        put("localTaskV12Meta", encodeLocalTaskV12MetaMap(state.localTaskV12Meta))
     }
 
     fun decodeAppState(obj: JSONObject): PersistedAppState {
+        val localMetaMap = obj.optJSONObject("localTaskV12Meta")
+            ?.let { decodeLocalTaskV12MetaMap(it) }
+            .orEmpty()
         val demoObj = obj.optJSONObject("localDemoSnapshot")
         val demoSnapshot = if (demoObj != null) {
-            decodeSnapshot(demoObj)
+            decodeSnapshot(demoObj, localMetaMap)
         } else {
             LocalDemoSeed.createSampleSnapshot()
         }
@@ -100,8 +106,57 @@ object JsonCodec {
             pinGuard = obj.optJSONObject("pinGuard")?.let { decodePinGuard(it) } ?: PinGuardState(),
             cloudSession = obj.optJSONObject("cloudSession")?.let { decodeCloudSession(it) } ?: CloudSession(),
             localDemoSnapshot = demoSnapshot,
-            cloudCachedSnapshot = cloudSnapObj?.let { decodeSnapshot(it) }
+            cloudCachedSnapshot = cloudSnapObj?.let { decodeSnapshot(it, localMetaMap) },
+            localTaskV12Meta = localMetaMap
         )
+    }
+
+    fun encodeLocalTaskV12MetaMap(metaMap: Map<String, LocalTaskV12Meta>): JSONObject = JSONObject().apply {
+        metaMap.forEach { (taskId, meta) ->
+            put(
+                taskId,
+                JSONObject().apply {
+                    put("alert_minutes_before", meta.alertMinutesBefore ?: JSONObject.NULL)
+                    put("voice_readout_enabled", meta.voiceReadoutEnabled)
+                    put(
+                        "day_time_overrides",
+                        JSONObject().apply {
+                            meta.dayTimeOverrides.toSortedMap().forEach { (dow, slot) ->
+                                put(
+                                    dow.toString(),
+                                    JSONObject().apply {
+                                        put("start_time", slot.startTime)
+                                        put("end_time", slot.endTime)
+                                    }
+                                )
+                            }
+                        }
+                    )
+                }
+            )
+        }
+    }
+
+    fun decodeLocalTaskV12MetaMap(obj: JSONObject): Map<String, LocalTaskV12Meta> {
+        val result = mutableMapOf<String, LocalTaskV12Meta>()
+        val taskIds = obj.keys()
+        while (taskIds.hasNext()) {
+            val taskId = taskIds.next()
+            val item = obj.optJSONObject(taskId) ?: continue
+            val overrides = decodeDayTimeOverridesObject(item.optJSONObject("day_time_overrides"))
+            val alertMins = if (!item.has("alert_minutes_before") || item.isNull("alert_minutes_before")) {
+                null
+            } else {
+                item.optInt("alert_minutes_before", -1).takeIf { it >= 0 }
+            }
+            val voice = alertMins != null && item.optBoolean("voice_readout_enabled", false)
+            result[taskId] = LocalTaskV12Meta(
+                dayTimeOverrides = overrides,
+                alertMinutesBefore = alertMins,
+                voiceReadoutEnabled = voice
+            )
+        }
+        return result
     }
 
     fun encodePinGuard(pin: PinGuardState): JSONObject = JSONObject().apply {
@@ -158,7 +213,10 @@ object JsonCodec {
         put("lastSyncedLabel", snapshot.lastSyncedLabel)
     }
 
-    fun decodeSnapshot(obj: JSONObject): FamilySnapshot {
+    fun decodeSnapshot(
+        obj: JSONObject,
+        localTaskMetaFallback: Map<String, LocalTaskV12Meta> = emptyMap()
+    ): FamilySnapshot {
         val family = decodeFamilyRow(obj.getJSONObject("family"))
         val childrenArr = obj.optJSONArray("children") ?: JSONArray()
         val tasksArr = obj.optJSONArray("tasks") ?: JSONArray()
@@ -167,7 +225,9 @@ object JsonCodec {
         return FamilySnapshot(
             family = family,
             children = (0 until childrenArr.length()).map { decodeChildRow(childrenArr.getJSONObject(it)) },
-            tasks = (0 until tasksArr.length()).map { decodeTaskRow(tasksArr.getJSONObject(it)) },
+            tasks = (0 until tasksArr.length()).map {
+                decodeTaskRow(tasksArr.getJSONObject(it), localTaskMetaFallback)
+            },
             exceptions = (0 until exceptionsArr.length()).map { decodeExceptionRow(exceptionsArr.getJSONObject(it)) },
             lastSyncedLabel = obj.optString("lastSyncedLabel", "本地缓存")
         )
@@ -239,41 +299,60 @@ object JsonCodec {
         put("voice_readout_enabled", task.voiceReadoutEnabled)
     }
 
-    fun decodeTaskRow(obj: JSONObject): ScheduleTask {
+    private fun decodeDayTimeOverridesObject(overridesObj: JSONObject?): Map<Int, DayTimeSlot> {
+        if (overridesObj == null) return emptyMap()
+        val dayOverrides = mutableMapOf<Int, DayTimeSlot>()
+        val keys = overridesObj.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val dow = key.toIntOrNull() ?: continue
+            if (dow !in 1..7) continue
+            val slotObj = overridesObj.optJSONObject(key) ?: continue
+            val st = TimeFormatter.normalizeHhMm(slotObj.optString("start_time", ""), "")
+            val et = TimeFormatter.normalizeHhMm(slotObj.optString("end_time", ""), "")
+            if (st.isNotBlank() && et.isNotBlank()) {
+                dayOverrides[dow] = DayTimeSlot(st, et)
+            }
+        }
+        return dayOverrides
+    }
+
+    fun decodeTaskRow(
+        obj: JSONObject,
+        localTaskMetaFallback: Map<String, LocalTaskV12Meta> = emptyMap()
+    ): ScheduleTask {
+        val taskId = obj.getString("id")
+        val localMeta = localTaskMetaFallback[taskId]
         val childIdsArr = obj.optJSONArray("child_ids") ?: JSONArray()
         val daysArr = obj.optJSONArray("days_of_week") ?: JSONArray()
         val overridesObj = obj.optJSONObject("day_time_overrides")
             ?: obj.optNullableString("day_time_overrides")?.let { raw ->
                 runCatching { JSONObject(raw) }.getOrNull()
             }
-        val dayOverrides = mutableMapOf<Int, DayTimeSlot>()
-        if (overridesObj != null) {
-            val keys = overridesObj.keys()
-            while (keys.hasNext()) {
-                val key = keys.next()
-                val dow = key.toIntOrNull() ?: continue
-                if (dow !in 1..7) continue
-                val slotObj = overridesObj.optJSONObject(key) ?: continue
-                val st = slotObj.optString("start_time", "").take(5)
-                val et = slotObj.optString("end_time", "").take(5)
-                if (st.isNotBlank() && et.isNotBlank()) {
-                    dayOverrides[dow] = DayTimeSlot(st, et)
-                }
-            }
-        }
-        val alertMinutes = if (!obj.has("alert_minutes_before") || obj.isNull("alert_minutes_before")) {
-            null
+        val dayOverrides = if (obj.has("day_time_overrides") && !obj.isNull("day_time_overrides")) {
+            decodeDayTimeOverridesObject(overridesObj)
         } else {
-            obj.optInt("alert_minutes_before", -1).takeIf { it >= 0 }
+            localMeta?.dayTimeOverrides.orEmpty()
+        }
+        val alertMinutes = when {
+            !obj.has("alert_minutes_before") -> localMeta?.alertMinutesBefore
+            obj.isNull("alert_minutes_before") -> null
+            else -> obj.optInt("alert_minutes_before", -1).takeIf { it >= 0 }
+        }
+        val voiceReadout = when {
+            alertMinutes == null -> false
+            !obj.has("voice_readout_enabled") -> localMeta?.voiceReadoutEnabled ?: false
+            obj.isNull("voice_readout_enabled") -> false
+            else -> obj.optBoolean("voice_readout_enabled", false)
         }
 
         return ScheduleTask(
-            id = obj.getString("id"),
+            id = taskId,
             familyId = obj.getString("family_id"),
             title = obj.getString("title"),
             childIds = (0 until childIdsArr.length()).map { childIdsArr.getString(it) },
-            startTime = obj.getString("start_time").take(5),
-            endTime = obj.getString("end_time").take(5),
+            startTime = TimeFormatter.normalizeHhMm(obj.optString("start_time", ""), "08:00"),
+            endTime = TimeFormatter.normalizeHhMm(obj.optString("end_time", ""), "09:00"),
             scheduleType = runCatching {
                 ScheduleType.valueOf(obj.optString("schedule_type", ScheduleType.WEEKLY.name))
             }.getOrDefault(ScheduleType.WEEKLY),
@@ -287,7 +366,7 @@ object JsonCodec {
             colorHex = obj.optString("color_hex", "#2563EB"),
             notes = obj.optString("notes", ""),
             alertMinutesBefore = alertMinutes,
-            voiceReadoutEnabled = obj.optBoolean("voice_readout_enabled", false)
+            voiceReadoutEnabled = voiceReadout
         )
     }
 
@@ -313,8 +392,12 @@ object JsonCodec {
         type = runCatching {
             ExceptionType.valueOf(obj.optString("exception_type", ExceptionType.SKIP.name))
         }.getOrDefault(ExceptionType.SKIP),
-        overrideStartTime = obj.optNullableString("override_start_time")?.take(5),
-        overrideEndTime = obj.optNullableString("override_end_time")?.take(5),
+        overrideStartTime = obj.optNullableString("override_start_time")
+            ?.let { TimeFormatter.normalizeHhMm(it, "") }
+            ?.takeIf { it.isNotEmpty() },
+        overrideEndTime = obj.optNullableString("override_end_time")
+            ?.let { TimeFormatter.normalizeHhMm(it, "") }
+            ?.takeIf { it.isNotEmpty() },
         overrideResponsiblePerson = obj.optNullableString("override_responsible_person"),
         overrideNotes = obj.optNullableString("override_notes")
     )

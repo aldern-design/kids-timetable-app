@@ -639,4 +639,157 @@ class KidsTimetableTest {
         val mutedState = parentState.copy(deviceAlertsEnabled = false)
         assertTrue(AlertAndDragHelper.computeUpcomingAlarms(mutedState, sample, now).isEmpty())
     }
+
+    @Test
+    fun exactStartAlertGraceWindow_pastLeadFallback_timeNormalization_andLegacyCloudMetaRestore() {
+        // 1) 验证时间规范化保留任务真实起止时间，绝不把有效时间重置为 00:00
+        assertEquals("16:30", TimeFormatter.normalizeHhMm("16:30", "08:00"))
+        assertEquals("08:05", TimeFormatter.normalizeHhMm("8:05", "16:00"))
+        assertEquals("09:15", TimeFormatter.normalizeHhMm("09:15:00", "16:00"))
+        assertEquals("00:00", TimeFormatter.normalizeHhMm("00:00", "16:00"))
+        assertEquals("16:00", TimeFormatter.normalizeHhMm("bad-input", "16:00"))
+
+        val child = ChildProfile("c1", "f1", "乐乐", "#2563EB", "KD-1", 0)
+        val onTimeTask = ScheduleTask(
+            id = "t-ontime",
+            familyId = "f1",
+            title = "英语绘本跟读",
+            childIds = listOf("c1"),
+            startTime = "10:45",
+            endTime = "11:15",
+            scheduleType = ScheduleType.SINGLE_DATE,
+            singleDate = "2026-12-21",
+            alertMinutesBefore = 0,
+            voiceReadoutEnabled = true
+        )
+        val snapOnTime = FamilySnapshot(
+            family = Family("f1", "测试家庭", "PR-100"),
+            children = listOf(child),
+            tasks = listOf(onTimeTask),
+            exceptions = emptyList()
+        )
+        val persistedOnTime = PersistedAppState(localDemoSnapshot = snapOnTime)
+
+        // 2) 同分钟宽限：用户在 10:45:15 刚刚保存或打开一个 10:45 准点提醒任务，仍须排入提醒并触发前台巡检
+        val nowSameMinute = LocalDateTime.of(2026, 12, 21, 10, 45, 15)
+        val plannedSameMin = AlertAndDragHelper.computeUpcomingAlarms(
+            persisted = persistedOnTime,
+            snapshot = snapOnTime,
+            now = nowSameMinute
+        )
+        assertEquals(1, plannedSameMin.size)
+        val expectedKey0 = "t-ontime|c1|2026-12-21|10:45|0"
+        assertEquals(expectedKey0, plannedSameMin.single().dedupKey)
+        assertEquals(0, plannedSameMin.single().effectiveLeadMinutes)
+
+        val dueForeground = AlertAndDragHelper.findDueForegroundAlarms(
+            persisted = persistedOnTime,
+            snapshot = snapOnTime,
+            now = nowSameMinute
+        )
+        assertEquals(1, dueForeground.size)
+        assertEquals(expectedKey0, dueForeground.single().dedupKey)
+
+        // 一旦去重账本标记该键已触发，闹钟规划与前台巡检均跳过，不会同分钟反复播报
+        assertTrue(
+            AlertAndDragHelper.computeUpcomingAlarms(
+                persisted = persistedOnTime,
+                snapshot = snapOnTime,
+                now = nowSameMinute,
+                alreadyFiredKeys = setOf(expectedKey0)
+            ).isEmpty()
+        )
+        assertTrue(
+            AlertAndDragHelper.findDueForegroundAlarms(
+                persisted = persistedOnTime,
+                snapshot = snapOnTime,
+                now = nowSameMinute,
+                alreadyFiredKeys = setOf(expectedKey0)
+            ).isEmpty()
+        )
+
+        // 3) 提前量已过但开始时刻未到：10:42 保存了 10:45 开始且设为“提前 5 分钟（10:40）”的日程 -> 自动回退在 10:45 准点提醒
+        val leadTask = onTimeTask.copy(id = "t-lead", alertMinutesBefore = 5)
+        val snapLead = snapOnTime.copy(tasks = listOf(leadTask))
+        val persistedLead = PersistedAppState(localDemoSnapshot = snapLead)
+        val nowAfterLeadBeforeStart = LocalDateTime.of(2026, 12, 21, 10, 42, 0)
+        val fallbackPlanned = AlertAndDragHelper.computeUpcomingAlarms(
+            persisted = persistedLead,
+            snapshot = snapLead,
+            now = nowAfterLeadBeforeStart
+        )
+        assertEquals(1, fallbackPlanned.size)
+        assertEquals("t-lead|c1|2026-12-21|10:45|0", fallbackPlanned.single().dedupKey)
+        assertEquals(0, fallbackPlanned.single().effectiveLeadMinutes)
+
+        // 4) 单次日程先拖拽产生 OVERRIDE 时间例外，后编辑整个任务修改起止时间 -> 自动清除旧的时间覆盖，生效新起止时间
+        val storeFile = File(tempFolder.newFolder(), "single_edit_override.json")
+        val controller = TimetableController(JsonStateStore(storeFile), initialDate = LocalDate.of(2026, 12, 21))
+        try {
+            val demoSnap = controller.uiState.value.activeSnapshot
+            val demoChildId = demoSnap.children.first().id
+            val demoSingleTask = onTimeTask.copy(
+                id = "t-single-demo",
+                familyId = demoSnap.family.id,
+                childIds = listOf(demoChildId)
+            )
+            assertNull(controller.saveScheduleTask(demoSingleTask))
+            assertNull(
+                controller.saveSingleOccurrenceException(
+                    taskId = demoSingleTask.id,
+                    childId = demoChildId,
+                    date = "2026-12-21",
+                    type = ExceptionType.OVERRIDE,
+                    overrideStartTime = "14:00",
+                    overrideEndTime = "14:30"
+                )
+            )
+            val afterOverride = ScheduleEngine.expandForDate(
+                controller.uiState.value.activeSnapshot,
+                LocalDate.of(2026, 12, 21)
+            ).first { it.taskId == demoSingleTask.id }
+            assertEquals("14:00", afterOverride.startTime)
+
+            assertNull(
+                controller.saveScheduleTask(
+                    demoSingleTask.copy(startTime = "15:20", endTime = "16:10")
+                )
+            )
+            val afterWholeEdit = ScheduleEngine.expandForDate(
+                controller.uiState.value.activeSnapshot,
+                LocalDate.of(2026, 12, 21)
+            ).first { it.taskId == demoSingleTask.id }
+            assertEquals("15:20", afterWholeEdit.startTime)
+            assertEquals("16:10", afterWholeEdit.endTime)
+            assertFalse(afterWholeEdit.isOverridden)
+        } finally {
+            controller.close()
+        }
+
+        // 5) 旧版 Supabase 表结构未包含 alert_minutes_before 列时，拉取云端快照应保留本机保存的提醒配置；显式 null 则保持不提醒
+        val fullRow = JsonCodec.encodeTaskRow(leadTask)
+        val legacyCloudRow = org.json.JSONObject(fullRow.toString()).apply {
+            remove("alert_minutes_before")
+            remove("voice_readout_enabled")
+            remove("day_time_overrides")
+        }
+        val fallbackMap = mapOf(
+            leadTask.id to com.kidstimetable.app.model.LocalTaskV12Meta(
+                dayTimeOverrides = emptyMap(),
+                alertMinutesBefore = 5,
+                voiceReadoutEnabled = true
+            )
+        )
+        val restoredFromLegacy = JsonCodec.decodeTaskRow(legacyCloudRow, fallbackMap)
+        assertEquals(5, restoredFromLegacy.alertMinutesBefore)
+        assertTrue(restoredFromLegacy.voiceReadoutEnabled)
+
+        val explicitDisabledRow = org.json.JSONObject(fullRow.toString()).apply {
+            put("alert_minutes_before", org.json.JSONObject.NULL)
+            put("voice_readout_enabled", false)
+        }
+        val explicitDisabled = JsonCodec.decodeTaskRow(explicitDisabledRow, fallbackMap)
+        assertNull(explicitDisabled.alertMinutesBefore)
+        assertFalse(explicitDisabled.voiceReadoutEnabled)
+    }
 }

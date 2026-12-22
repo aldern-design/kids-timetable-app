@@ -51,6 +51,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import com.kidstimetable.app.alerts.AlarmScheduler
 import com.kidstimetable.app.alerts.ChineseTtsSpeaker
+import com.kidstimetable.app.alerts.InAppAlertNotice
 import com.kidstimetable.app.data.JsonStateStore
 import com.kidstimetable.app.data.TimetableController
 import com.kidstimetable.app.data.TopDestination
@@ -75,8 +76,10 @@ import com.kidstimetable.app.ui.screens.FamilyManagementScreen
 import com.kidstimetable.app.ui.screens.MonthTimetableView
 import com.kidstimetable.app.ui.screens.WeekTimetableView
 import com.kidstimetable.app.ui.theme.KidsTimetableTheme
+import kotlinx.coroutines.delay
 import java.io.File
 import java.time.LocalDate
+import java.time.LocalDateTime
 
 private data class PendingDragMove(
     val moved: ExpandedOccurrence,
@@ -119,12 +122,14 @@ class MainActivity : ComponentActivity() {
 fun KidsTimetableRoot(controller: TimetableController) {
     val state by controller.uiState.collectAsState()
     val ttsUiState by ChineseTtsSpeaker.uiState.collectAsState()
+    val inAppAlertBanner by AlarmScheduler.inAppAlertBanner.collectAsState()
     val context = LocalContext.current
     val config = LocalConfiguration.current
     val isTabletWide = config.screenWidthDp >= 720
 
     var showTaskEditor by remember { mutableStateOf(false) }
     var editingTask by remember { mutableStateOf<ScheduleTask?>(null) }
+    var editingOccurrence by remember { mutableStateOf<ExpandedOccurrence?>(null) }
     var defaultEditorDate by remember { mutableStateOf<LocalDate?>(null) }
     var activeOccurrence by remember { mutableStateOf<ExpandedOccurrence?>(null) }
     var pendingDragMove by remember { mutableStateOf<PendingDragMove?>(null) }
@@ -136,19 +141,57 @@ fun KidsTimetableRoot(controller: TimetableController) {
         contract = ActivityResultContracts.RequestPermission(),
         onResult = { }
     )
-    val hasConfiguredAlerts = remember(state.activeSnapshot.tasks) {
-        state.activeSnapshot.tasks.any { it.alertMinutesBefore != null }
-    }
-    LaunchedEffect(state.persisted.deviceAlertsEnabled, hasConfiguredAlerts) {
+    LaunchedEffect(state.persisted.deviceAlertsEnabled) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             state.persisted.deviceAlertsEnabled &&
-            hasConfiguredAlerts &&
             !notifPermissionRequested &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             notifPermissionRequested = true
             notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    // 前台准点巡检：界面打开期间每 3 秒校验一次到点日程，配合 FiredAlertLedger 幂等触发横幅、通知与语音播报
+    LaunchedEffect(state.persisted.deviceAlertsEnabled) {
+        if (!state.persisted.deviceAlertsEnabled) return@LaunchedEffect
+        while (true) {
+            val curState = controller.uiState.value
+            if (curState.persisted.deviceAlertsEnabled) {
+                val firedKeys = AlarmScheduler.getFiredAlertKeys(context)
+                val dueList = AlertAndDragHelper.findDueForegroundAlarms(
+                    persisted = curState.persisted,
+                    snapshot = curState.activeSnapshot,
+                    now = LocalDateTime.now(),
+                    alreadyFiredKeys = firedKeys
+                )
+                for (due in dueList) {
+                    val occ = due.occurrence
+                    val speech = AlertAndDragHelper.buildSpeechText(
+                        occurrence = occ,
+                        timeFormat = curState.persisted.timeDisplayFormat,
+                        isAlarmTrigger = true
+                    )
+                    AlarmScheduler.dispatchDueAlert(
+                        context = context,
+                        persisted = curState.persisted,
+                        snapshot = curState.activeSnapshot,
+                        dedupKey = due.dedupKey,
+                        notificationId = due.requestCode,
+                        childName = occ.childNickname,
+                        title = occ.title,
+                        startTime = occ.startTime,
+                        endTime = occ.endTime,
+                        responsible = occ.responsiblePerson,
+                        notes = occ.notes,
+                        leadMinutes = due.effectiveLeadMinutes,
+                        voiceEnabled = occ.voiceReadoutEnabled,
+                        speechText = speech
+                    )
+                }
+            }
+            delay(3_000L)
         }
     }
 
@@ -235,8 +278,14 @@ fun KidsTimetableRoot(controller: TimetableController) {
                         state = state,
                         isWideScreen = true,
                         controller = controller,
+                        inAppAlert = inAppAlertBanner,
+                        onDismissInAppAlert = {
+                            ChineseTtsSpeaker.stop()
+                            AlarmScheduler.dismissInAppBanner()
+                        },
                         onOpenNewTask = { date ->
                             editingTask = null
+                            editingOccurrence = null
                             defaultEditorDate = date
                             showTaskEditor = true
                         },
@@ -250,6 +299,7 @@ fun KidsTimetableRoot(controller: TimetableController) {
                         FloatingActionButton(
                             onClick = {
                                 editingTask = null
+                                editingOccurrence = null
                                 defaultEditorDate = state.selectedDate
                                 showTaskEditor = true
                             },
@@ -275,6 +325,7 @@ fun KidsTimetableRoot(controller: TimetableController) {
                         FloatingActionButton(
                             onClick = {
                                 editingTask = null
+                                editingOccurrence = null
                                 defaultEditorDate = state.selectedDate
                                 showTaskEditor = true
                             },
@@ -317,8 +368,14 @@ fun KidsTimetableRoot(controller: TimetableController) {
                         state = state,
                         isWideScreen = false,
                         controller = controller,
+                        inAppAlert = inAppAlertBanner,
+                        onDismissInAppAlert = {
+                            ChineseTtsSpeaker.stop()
+                            AlarmScheduler.dismissInAppBanner()
+                        },
                         onOpenNewTask = { date ->
                             editingTask = null
+                            editingOccurrence = null
                             defaultEditorDate = date
                             showTaskEditor = true
                         },
@@ -340,9 +397,11 @@ fun KidsTimetableRoot(controller: TimetableController) {
             children = state.activeSnapshot.children,
             defaultDate = defaultEditorDate ?: state.selectedDate,
             timeFormat = state.persisted.timeDisplayFormat,
+            editingOccurrence = editingOccurrence,
             onDismiss = {
                 showTaskEditor = false
                 editingTask = null
+                editingOccurrence = null
                 defaultEditorDate = null
             },
             onSave = { draft -> controller.saveScheduleTask(draft) }
@@ -415,6 +474,7 @@ fun KidsTimetableRoot(controller: TimetableController) {
             onRequestEditWholeSeries = {
                 if (rawTask != null) {
                     editingTask = rawTask
+                    editingOccurrence = selectedOcc
                     defaultEditorDate = LocalDate.parse(selectedOcc.date)
                     showTaskEditor = true
                 }
@@ -485,6 +545,8 @@ private fun MainScreenBody(
     state: com.kidstimetable.app.data.TimetableUiState,
     isWideScreen: Boolean,
     controller: TimetableController,
+    inAppAlert: InAppAlertNotice?,
+    onDismissInAppAlert: () -> Unit,
     onOpenNewTask: (LocalDate) -> Unit,
     onSelectOccurrence: (ExpandedOccurrence) -> Unit,
     onDragMoveAfter: (ExpandedOccurrence, ExpandedOccurrence) -> Unit,
@@ -505,6 +567,38 @@ private fun MainScreenBody(
             onRequestEnterKidsMode = onRequestEnterKidsMode,
             onRequestUnlockParentMode = onRequestUnlockParentMode
         )
+
+        if (inAppAlert != null) {
+            val leadTag = if (inAppAlert.leadMinutes > 0) {
+                "（${inAppAlert.leadMinutes}分钟后开始）"
+            } else {
+                "（现在开始）"
+            }
+            Surface(
+                color = Color(0xFFFEF3C7),
+                shape = RoundedCornerShape(0.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "🔔 到点提醒：${inAppAlert.childName} · ${inAppAlert.title} ${inAppAlert.startTime}-${inAppAlert.endTime}$leadTag",
+                        color = Color(0xFF92400E),
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onDismissInAppAlert) {
+                        Text("我知道了", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
 
         if (state.errorBanner != null || state.statusBanner != null) {
             val isErr = state.errorBanner != null

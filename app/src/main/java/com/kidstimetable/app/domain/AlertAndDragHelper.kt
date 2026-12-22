@@ -27,13 +27,23 @@ enum class DragUpdateScope {
 
 data class PlannedAlarm(
     val alarmKey: String,
+    val dedupKey: String,
     val requestCode: Int,
     val triggerEpochMillis: Long,
     val triggerDateTimeIso: String,
+    val effectiveLeadMinutes: Int,
     val occurrence: ExpandedOccurrence
 )
 
 object AlertAndDragHelper {
+
+    fun buildAlertDedupKey(
+        taskId: String,
+        childId: String,
+        date: String,
+        startTime: String,
+        leadMinutes: Int
+    ): String = "$taskId|$childId|$date|${TimeFormatter.normalizeHhMm(startTime, startTime)}|$leadMinutes"
 
     /**
      * 日视图拖拽排序：将被拖动的任务排在上方目标任务之后，
@@ -203,20 +213,8 @@ object AlertAndDragHelper {
         }.joinToString("")
     }
 
-    /**
-     * 计算未来 N 天内待触发的本地提醒闹钟列表（自动跳过已请假 SKIP 日程、遵循单次调课与分星期时段）。
-     */
-    fun computeUpcomingAlarms(
-        persisted: PersistedAppState,
-        snapshot: FamilySnapshot,
-        now: LocalDateTime,
-        zoneId: ZoneId = ZoneId.systemDefault(),
-        horizonDays: Long = 7L,
-        maxCount: Int = 48
-    ): List<PlannedAlarm> {
-        if (!persisted.deviceAlertsEnabled) return emptyList()
-
-        val deviceChildFilter = when {
+    private fun resolveDeviceChildFilter(persisted: PersistedAppState): String? {
+        return when {
             persisted.syncBackendMode == SyncBackendMode.SUPABASE_CLOUD &&
                 persisted.cloudSession.accountRole == AccountRole.CHILD ->
                 persisted.cloudSession.boundChildId
@@ -225,7 +223,25 @@ object AlertAndDragHelper {
                 persisted.lockedChildIdOnParentDevice
             else -> null
         }
+    }
 
+    /**
+     * 计算未来 N 天内待触发的本地提醒闹钟列表（自动跳过已请假 SKIP 日程、遵循单次调课与分星期时段）。
+     * - 支持“同分钟保存宽限窗口”（如 10:45:15 新建/编辑 10:45 日程，若未触发则立即安排在 2 秒后触发）
+     * - 支持“提前量已过自动回退准点提醒”（如 10:42 新建 10:45 且设提前 5 分钟，自动回退为 10:45 准点提醒）
+     */
+    fun computeUpcomingAlarms(
+        persisted: PersistedAppState,
+        snapshot: FamilySnapshot,
+        now: LocalDateTime,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        horizonDays: Long = 7L,
+        maxCount: Int = 48,
+        alreadyFiredKeys: Set<String> = emptySet()
+    ): List<PlannedAlarm> {
+        if (!persisted.deviceAlertsEnabled) return emptyList()
+
+        val deviceChildFilter = resolveDeviceChildFilter(persisted)
         val startDay = now.toLocalDate()
         val endDay = startDay.plusDays(horizonDays.coerceAtLeast(1L))
         val expanded = ScheduleEngine.expandRange(
@@ -239,29 +255,160 @@ object AlertAndDragHelper {
         val candidates = mutableListOf<PlannedAlarm>()
         for ((_, list) in expanded) {
             for (occ in list) {
-                val leadMinutes = occ.alertMinutesBefore ?: continue
+                val configuredLead = occ.alertMinutesBefore ?: continue
                 val date = runCatching { LocalDate.parse(occ.date) }.getOrNull() ?: continue
-                val startTime = runCatching { LocalTime.parse(occ.startTime) }.getOrNull() ?: continue
-                val triggerDt = date.atTime(startTime).minusMinutes(leadMinutes.toLong())
-                if (!triggerDt.isAfter(now)) continue
+                val normalizedStart = TimeFormatter.normalizeHhMm(occ.startTime, "")
+                val startTime = runCatching { LocalTime.parse(normalizedStart) }.getOrNull() ?: continue
+                val startDt = date.atTime(startTime)
+                val nominalTriggerDt = startDt.minusMinutes(configuredLead.toLong())
+                val primaryDedupKey = buildAlertDedupKey(
+                    taskId = occ.taskId,
+                    childId = occ.childId,
+                    date = occ.date,
+                    startTime = normalizedStart,
+                    leadMinutes = configuredLead
+                )
 
-                val key = "${occ.taskId}|${occ.childId}|${occ.date}"
-                val reqCode = ((key.hashCode() and 0x7FFFFFFF) % 1_000_000_000) + 10_000
-                val epochMillis = triggerDt.atZone(zoneId).toInstant().toEpochMilli()
+                var chosenTriggerDt: LocalDateTime? = null
+                var chosenDedupKey = primaryDedupKey
+                var chosenLeadMinutes = configuredLead
+
+                if (nominalTriggerDt.isAfter(now)) {
+                    if (primaryDedupKey !in alreadyFiredKeys) {
+                        chosenTriggerDt = nominalTriggerDt
+                    }
+                } else if (!now.isAfter(nominalTriggerDt.plusSeconds(59))) {
+                    if (primaryDedupKey !in alreadyFiredKeys) {
+                        chosenTriggerDt = now.plusSeconds(2)
+                    }
+                } else if (configuredLead > 0 && !now.isAfter(startDt.plusSeconds(59))) {
+                    val startDedupKey = buildAlertDedupKey(
+                        taskId = occ.taskId,
+                        childId = occ.childId,
+                        date = occ.date,
+                        startTime = normalizedStart,
+                        leadMinutes = 0
+                    )
+                    if (primaryDedupKey !in alreadyFiredKeys && startDedupKey !in alreadyFiredKeys) {
+                        chosenDedupKey = startDedupKey
+                        chosenLeadMinutes = 0
+                        chosenTriggerDt = if (startDt.isAfter(now)) startDt else now.plusSeconds(2)
+                    }
+                }
+
+                val finalTriggerDt = chosenTriggerDt ?: continue
+                val reqCode = ((chosenDedupKey.hashCode() and 0x7FFFFFFF) % 1_000_000_000) + 10_000
+                val epochMillis = finalTriggerDt.atZone(zoneId).toInstant().toEpochMilli()
+                val effectiveOcc = if (chosenLeadMinutes == configuredLead && occ.startTime == normalizedStart) {
+                    occ
+                } else {
+                    occ.copy(startTime = normalizedStart, alertMinutesBefore = chosenLeadMinutes)
+                }
                 candidates.add(
                     PlannedAlarm(
-                        alarmKey = key,
+                        alarmKey = chosenDedupKey,
+                        dedupKey = chosenDedupKey,
                         requestCode = reqCode,
                         triggerEpochMillis = epochMillis,
-                        triggerDateTimeIso = triggerDt.toString(),
-                        occurrence = occ
+                        triggerDateTimeIso = finalTriggerDt.toString(),
+                        effectiveLeadMinutes = chosenLeadMinutes,
+                        occurrence = effectiveOcc
                     )
                 )
             }
         }
 
         return candidates
-            .sortedWith(compareBy<PlannedAlarm> { it.triggerEpochMillis }.thenBy { it.alarmKey })
+            .sortedWith(compareBy<PlannedAlarm> { it.triggerEpochMillis }.thenBy { it.dedupKey })
             .take(maxCount)
+    }
+
+    /**
+     * 前台打开应用时的秒级准点巡检：查找触发时间落在 [now - 85s, now] 且尚未在 FiredAlertLedger 标记过的提醒。
+     */
+    fun findDueForegroundAlarms(
+        persisted: PersistedAppState,
+        snapshot: FamilySnapshot,
+        now: LocalDateTime,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        alreadyFiredKeys: Set<String> = emptySet()
+    ): List<PlannedAlarm> {
+        if (!persisted.deviceAlertsEnabled) return emptyList()
+
+        val deviceChildFilter = resolveDeviceChildFilter(persisted)
+        val today = now.toLocalDate()
+        val expanded = ScheduleEngine.expandRange(
+            snapshot = snapshot,
+            startDate = today.minusDays(1),
+            endDate = today.plusDays(1),
+            childFilterId = deviceChildFilter,
+            includeSkipped = false
+        )
+
+        val dueList = mutableListOf<PlannedAlarm>()
+        for ((_, list) in expanded) {
+            for (occ in list) {
+                val configuredLead = occ.alertMinutesBefore ?: continue
+                val date = runCatching { LocalDate.parse(occ.date) }.getOrNull() ?: continue
+                val normalizedStart = TimeFormatter.normalizeHhMm(occ.startTime, "")
+                val startTime = runCatching { LocalTime.parse(normalizedStart) }.getOrNull() ?: continue
+                val startDt = date.atTime(startTime)
+                val nominalTriggerDt = startDt.minusMinutes(configuredLead.toLong())
+                val primaryDedupKey = buildAlertDedupKey(
+                    taskId = occ.taskId,
+                    childId = occ.childId,
+                    date = occ.date,
+                    startTime = normalizedStart,
+                    leadMinutes = configuredLead
+                )
+
+                var matchedDt: LocalDateTime? = null
+                var matchedKey = primaryDedupKey
+                var matchedLead = configuredLead
+
+                if (!now.isBefore(nominalTriggerDt) && !now.isAfter(nominalTriggerDt.plusSeconds(85))) {
+                    if (primaryDedupKey !in alreadyFiredKeys) {
+                        matchedDt = nominalTriggerDt
+                    }
+                } else if (configuredLead > 0 &&
+                    !now.isBefore(startDt) &&
+                    !now.isAfter(startDt.plusSeconds(85))
+                ) {
+                    val startDedupKey = buildAlertDedupKey(
+                        taskId = occ.taskId,
+                        childId = occ.childId,
+                        date = occ.date,
+                        startTime = normalizedStart,
+                        leadMinutes = 0
+                    )
+                    if (primaryDedupKey !in alreadyFiredKeys && startDedupKey !in alreadyFiredKeys) {
+                        matchedDt = startDt
+                        matchedKey = startDedupKey
+                        matchedLead = 0
+                    }
+                }
+
+                val triggerDt = matchedDt ?: continue
+                val reqCode = ((matchedKey.hashCode() and 0x7FFFFFFF) % 1_000_000_000) + 10_000
+                val epochMillis = triggerDt.atZone(zoneId).toInstant().toEpochMilli()
+                val effectiveOcc = occ.copy(
+                    startTime = normalizedStart,
+                    alertMinutesBefore = matchedLead
+                )
+                dueList.add(
+                    PlannedAlarm(
+                        alarmKey = matchedKey,
+                        dedupKey = matchedKey,
+                        requestCode = reqCode,
+                        triggerEpochMillis = epochMillis,
+                        triggerDateTimeIso = triggerDt.toString(),
+                        effectiveLeadMinutes = matchedLead,
+                        occurrence = effectiveOcc
+                    )
+                )
+            }
+        }
+
+        return dueList.sortedWith(compareBy<PlannedAlarm> { it.triggerEpochMillis }.thenBy { it.dedupKey })
     }
 }
