@@ -56,7 +56,187 @@ class JsonStateStore(private val storageFile: File) {
     }
 }
 
+data class ParsedSyncBundle(
+    val snapshot: FamilySnapshot,
+    val exportedAtLabel: String
+)
+
 object JsonCodec {
+    const val SYNC_BUNDLE_APP_ID = "com.kidstimetable.app"
+    const val SYNC_BUNDLE_SCHEMA_VERSION = 1
+
+    fun encodeSyncBundle(
+        snapshot: FamilySnapshot,
+        exportedAtIso: String,
+        exportedAtLabel: String
+    ): String = JSONObject().apply {
+        put("app_id", SYNC_BUNDLE_APP_ID)
+        put("schema_version", SYNC_BUNDLE_SCHEMA_VERSION)
+        put("exported_at", exportedAtIso)
+        put("exported_at_label", exportedAtLabel)
+        put("snapshot", encodeSnapshot(snapshot))
+    }.toString(2)
+
+    fun decodeSyncBundle(rawJson: String): Result<ParsedSyncBundle> {
+        val cleaned = rawJson
+            .removePrefix("\uFEFF")
+            .trim()
+            .removePrefix("\uFEFF")
+            .trim()
+        if (cleaned.isEmpty()) {
+            return Result.failure(
+                IllegalArgumentException("所选文件内容为空，请选择有效的家庭儿童时间表同步文件")
+            )
+        }
+
+        val root = try {
+            JSONObject(cleaned)
+        } catch (_: Exception) {
+            return Result.failure(
+                IllegalArgumentException("所选文件不是有效的 JSON 格式，请选择家庭儿童时间表导出的 .json 文件")
+            )
+        }
+
+        if (root.has("app_id") && !root.isNull("app_id")) {
+            val appId = root.optString("app_id", "")
+            if (appId.isNotBlank() && appId != SYNC_BUNDLE_APP_ID) {
+                return Result.failure(
+                    IllegalArgumentException("所选文件不是有效的家庭儿童时间表同步文件")
+                )
+            }
+        }
+
+        val localMetaFallback = root.optJSONObject("localTaskV12Meta")
+            ?.let { decodeLocalTaskV12MetaMap(it) }
+            .orEmpty()
+
+        val snapObj: JSONObject
+        val exportedAtLabel: String
+        val bundleSnap = root.optJSONObject("snapshot")
+        val appDemoSnap = root.optJSONObject("localDemoSnapshot")
+        val appCloudSnap = if (root.isNull("cloudCachedSnapshot")) null else root.optJSONObject("cloudCachedSnapshot")
+
+        when {
+            bundleSnap != null -> {
+                snapObj = bundleSnap
+                exportedAtLabel = root.optNullableString("exported_at_label")
+                    ?: root.optNullableString("exported_at")
+                    ?: bundleSnap.optNullableString("lastSyncedLabel")
+                    ?: "未知时间"
+            }
+            appDemoSnap != null || appCloudSnap != null -> {
+                val preferCloud = root.optString("syncBackendMode", "") == SyncBackendMode.SUPABASE_CLOUD.name
+                snapObj = if (preferCloud && appCloudSnap != null) {
+                    appCloudSnap
+                } else {
+                    appDemoSnap ?: appCloudSnap!!
+                }
+                exportedAtLabel = snapObj.optNullableString("lastSyncedLabel") ?: "本地备份文件"
+            }
+            root.optJSONObject("family") != null && root.optJSONArray("children") != null -> {
+                snapObj = root
+                exportedAtLabel = snapObj.optNullableString("lastSyncedLabel") ?: "直接快照文件"
+            }
+            else -> {
+                return Result.failure(
+                    IllegalArgumentException("所选文件不是有效的家庭儿童时间表同步文件")
+                )
+            }
+        }
+
+        if (snapObj.optJSONObject("family") == null || snapObj.optJSONArray("children") == null) {
+            return Result.failure(
+                IllegalArgumentException("所选文件不是有效的家庭儿童时间表同步文件")
+            )
+        }
+
+        val decoded = try {
+            decodeSnapshot(snapObj, localMetaFallback)
+        } catch (_: Exception) {
+            return Result.failure(
+                IllegalArgumentException("同步文件内容损坏或缺少必要字段，无法导入")
+            )
+        }
+
+        val familyId = decoded.family.id.trim().ifBlank { "family-default" }
+        val sanitizedFamily = decoded.family.copy(
+            id = familyId,
+            name = decoded.family.name.trim().ifBlank { "温馨之家" }
+        )
+        val sanitizedChildren = decoded.children
+            .filter { it.id.isNotBlank() && it.nickname.trim().isNotBlank() }
+            .distinctBy { it.id }
+            .mapIndexed { idx, child ->
+                child.copy(
+                    familyId = familyId,
+                    nickname = child.nickname.trim(),
+                    sortOrder = idx
+                )
+            }
+        if (sanitizedChildren.isEmpty()) {
+            return Result.failure(
+                IllegalArgumentException("同步文件中没有有效的孩子档案，无法导入")
+            )
+        }
+
+        val validChildIds = sanitizedChildren.map { it.id }.toSet()
+        val sanitizedTasks = decoded.tasks.mapNotNull { task ->
+            val cleanTitle = task.title.trim()
+            if (task.id.isBlank() || cleanTitle.isBlank()) return@mapNotNull null
+            val validAssigned = task.childIds.filter { it in validChildIds }.distinct()
+            if (validAssigned.isEmpty()) return@mapNotNull null
+            val st = TimeFormatter.normalizeHhMm(task.startTime, "08:00")
+            val et = TimeFormatter.normalizeHhMm(task.endTime, "09:00")
+            val cleanOverrides = task.dayTimeOverrides
+                .filterKeys { it in 1..7 }
+                .mapValues { (_, slot) ->
+                    DayTimeSlot(
+                        startTime = TimeFormatter.normalizeHhMm(slot.startTime, st),
+                        endTime = TimeFormatter.normalizeHhMm(slot.endTime, et)
+                    )
+                }
+            val cleanAlert = task.alertMinutesBefore?.takeIf { it >= 0 }
+            task.copy(
+                familyId = familyId,
+                title = cleanTitle,
+                childIds = validAssigned,
+                startTime = st,
+                endTime = et,
+                dayTimeOverrides = cleanOverrides,
+                alertMinutesBefore = cleanAlert,
+                voiceReadoutEnabled = cleanAlert != null && task.voiceReadoutEnabled
+            )
+        }.distinctBy { it.id }
+
+        val validTaskMap = sanitizedTasks.associateBy { it.id }
+        val sanitizedExceptions = decoded.exceptions.mapNotNull { ex ->
+            val task = validTaskMap[ex.taskId] ?: return@mapNotNull null
+            if (ex.childId !in task.childIds || ex.exceptionDate.length < 10) return@mapNotNull null
+            ex.copy(
+                familyId = familyId,
+                exceptionDate = ex.exceptionDate.take(10),
+                overrideStartTime = ex.overrideStartTime
+                    ?.let { TimeFormatter.normalizeHhMm(it, "") }
+                    ?.takeIf { it.isNotEmpty() },
+                overrideEndTime = ex.overrideEndTime
+                    ?.let { TimeFormatter.normalizeHhMm(it, "") }
+                    ?.takeIf { it.isNotEmpty() }
+            )
+        }
+
+        return Result.success(
+            ParsedSyncBundle(
+                snapshot = FamilySnapshot(
+                    family = sanitizedFamily,
+                    children = sanitizedChildren,
+                    tasks = sanitizedTasks,
+                    exceptions = sanitizedExceptions,
+                    lastSyncedLabel = decoded.lastSyncedLabel
+                ),
+                exportedAtLabel = exportedAtLabel
+            )
+        )
+    }
 
     fun encodeAppState(state: PersistedAppState): JSONObject = JSONObject().apply {
         put("syncBackendMode", state.syncBackendMode.name)
@@ -78,6 +258,9 @@ object JsonCodec {
     }
 
     fun decodeAppState(obj: JSONObject): PersistedAppState {
+        val rawMode = runCatching {
+            SyncBackendMode.valueOf(obj.optString("syncBackendMode", SyncBackendMode.LOCAL_DEMO.name))
+        }.getOrDefault(SyncBackendMode.LOCAL_DEMO)
         val localMetaMap = obj.optJSONObject("localTaskV12Meta")
             ?.let { decodeLocalTaskV12MetaMap(it) }
             .orEmpty()
@@ -88,11 +271,24 @@ object JsonCodec {
             LocalDemoSeed.createSampleSnapshot()
         }
         val cloudSnapObj = if (obj.isNull("cloudCachedSnapshot")) null else obj.optJSONObject("cloudCachedSnapshot")
+        val cloudSnapshot = cloudSnapObj?.let { decodeSnapshot(it, localMetaMap) }
+
+        // v1.3.0 平滑升级迁移：若旧版处于 SUPABASE_CLOUD 且存有云端快照，自动提升为本机快照并切换为本机文件同步模式
+        val effectiveLocalSnapshot = if (rawMode == SyncBackendMode.SUPABASE_CLOUD && cloudSnapshot != null) {
+            cloudSnapshot
+        } else {
+            demoSnapshot
+        }
+        val mergedMeta = localMetaMap + effectiveLocalSnapshot.tasks.associate { t ->
+            t.id to LocalTaskV12Meta(
+                dayTimeOverrides = t.dayTimeOverrides,
+                alertMinutesBefore = t.alertMinutesBefore,
+                voiceReadoutEnabled = t.voiceReadoutEnabled
+            )
+        }
 
         return PersistedAppState(
-            syncBackendMode = runCatching {
-                SyncBackendMode.valueOf(obj.optString("syncBackendMode", SyncBackendMode.LOCAL_DEMO.name))
-            }.getOrDefault(SyncBackendMode.LOCAL_DEMO),
+            syncBackendMode = SyncBackendMode.LOCAL_DEMO,
             timeDisplayFormat = runCatching {
                 TimeDisplayFormat.valueOf(obj.optString("timeDisplayFormat", TimeDisplayFormat.HOUR_24.name))
             }.getOrDefault(TimeDisplayFormat.HOUR_24),
@@ -105,9 +301,9 @@ object JsonCodec {
             deviceVoiceReadoutEnabled = obj.optBoolean("deviceVoiceReadoutEnabled", true),
             pinGuard = obj.optJSONObject("pinGuard")?.let { decodePinGuard(it) } ?: PinGuardState(),
             cloudSession = obj.optJSONObject("cloudSession")?.let { decodeCloudSession(it) } ?: CloudSession(),
-            localDemoSnapshot = demoSnapshot,
-            cloudCachedSnapshot = cloudSnapObj?.let { decodeSnapshot(it, localMetaMap) },
-            localTaskV12Meta = localMetaMap
+            localDemoSnapshot = effectiveLocalSnapshot,
+            cloudCachedSnapshot = cloudSnapshot,
+            localTaskV12Meta = mergedMeta
         )
     }
 

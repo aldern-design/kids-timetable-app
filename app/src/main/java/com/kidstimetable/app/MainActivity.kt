@@ -70,9 +70,9 @@ import com.kidstimetable.app.ui.components.TaskEditorDialog
 import com.kidstimetable.app.ui.components.TimetableTopBar
 import com.kidstimetable.app.ui.components.UnlockParentPinDialog
 import com.kidstimetable.app.ui.components.formatPeriodTitle
-import com.kidstimetable.app.ui.screens.CloudSyncScreen
 import com.kidstimetable.app.ui.screens.DayTimetableView
 import com.kidstimetable.app.ui.screens.FamilyManagementScreen
+import com.kidstimetable.app.ui.screens.FileSyncScreen
 import com.kidstimetable.app.ui.screens.MonthTimetableView
 import com.kidstimetable.app.ui.screens.WeekTimetableView
 import com.kidstimetable.app.ui.theme.KidsTimetableTheme
@@ -237,7 +237,7 @@ fun KidsTimetableRoot(controller: TimetableController) {
         when (dest) {
             TopDestination.TIMETABLE -> "历"
             TopDestination.FAMILY -> "家"
-            TopDestination.CLOUD_SYNC -> "云"
+            TopDestination.CLOUD_SYNC -> "同"
         }
     }
     val canShowAddFab = state.currentTab == TopDestination.TIMETABLE && state.permissions.canEditSchedule
@@ -693,15 +693,15 @@ private fun MainScreenBody(
             }
 
             TopDestination.CLOUD_SYNC -> {
-                CloudSyncScreen(
+                FileSyncScreen(
                     state = state,
-                    onSaveEndpoint = { u, k -> controller.saveSupabaseEndpoint(u, k) },
-                    onAuthenticate = { e, p, up -> controller.authenticateSupabase(e, p, up) },
-                    onCreateCloudFamily = { fn, dn -> controller.createCloudFamily(fn, dn) },
-                    onJoinCloudFamily = { code, dn -> controller.joinCloudFamilyByInvite(code, dn) },
-                    onRefreshNow = { controller.refreshCloudNow() },
-                    onSwitchToLocalDemo = { controller.switchToLocalDemoMode() },
-                    onSignOut = { controller.signOutCloudAccount() }
+                    onExportSyncBundle = { label -> controller.exportSyncBundleJson(label) },
+                    onParseSyncBundle = { raw -> controller.parseSyncBundleForPreview(raw) },
+                    onApplyImportedBundle = { bundle, merge, label ->
+                        controller.applyImportedSyncBundle(bundle, merge, label)
+                    },
+                    onPostStatus = { controller.postUserStatus(it) },
+                    onPostError = { controller.postUserError(it) }
                 )
             }
         }

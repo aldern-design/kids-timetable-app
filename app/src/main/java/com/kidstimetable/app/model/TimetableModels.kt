@@ -11,7 +11,7 @@ enum class DeviceViewMode(val label: String) {
 }
 
 enum class SyncBackendMode(val label: String) {
-    LOCAL_DEMO("本地体验模式"),
+    LOCAL_DEMO("本机存储 · 文件同步"),
     SUPABASE_CLOUD("云端实时同步")
 }
 

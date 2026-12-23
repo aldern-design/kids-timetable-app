@@ -31,6 +31,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.security.SecureRandom
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.format.DateTimeFormatter
 import java.util.UUID
 
 enum class TopDestination(val label: String) {
@@ -68,15 +71,21 @@ class TimetableController(
     val uiState: StateFlow<TimetableUiState>
 
     init {
-        val loaded = stateStore.loadOrDefault(initialDate)
+        val loadedRaw = stateStore.loadOrDefault(initialDate)
+        val loaded = if (loadedRaw.syncBackendMode != SyncBackendMode.LOCAL_DEMO) {
+            val migrated = loadedRaw.copy(
+                syncBackendMode = SyncBackendMode.LOCAL_DEMO,
+                localDemoSnapshot = loadedRaw.cloudCachedSnapshot ?: loadedRaw.localDemoSnapshot
+            )
+            stateStore.save(migrated)
+            migrated
+        } else {
+            loadedRaw
+        }
         val initialUi = buildUiState(loaded, selectedDate = initialDate)
         _uiState = MutableStateFlow(initialUi)
         uiState = _uiState.asStateFlow()
         onStatePersisted?.invoke(loaded, initialUi.activeSnapshot)
-
-        if (loaded.syncBackendMode == SyncBackendMode.SUPABASE_CLOUD && loaded.cloudSession.hasJoinedFamily) {
-            startRealtimeAndRefresh()
-        }
     }
 
     fun close() {
@@ -160,6 +169,10 @@ class TimetableController(
 
     fun postUserError(msg: String) {
         postError(msg)
+    }
+
+    fun postUserStatus(msg: String) {
+        _uiState.value = _uiState.value.copy(statusBanner = msg, errorBanner = null)
     }
 
     fun selectChildFilter(childId: String?) {
@@ -716,14 +729,222 @@ class TimetableController(
         val cur = _uiState.value
         if (!cur.permissions.canManageFamilyAndPin) return
         val freshDemo = LocalDemoSeed.createSampleSnapshot(cur.selectedDate)
+        val freshMeta = freshDemo.tasks.associate { t ->
+            t.id to LocalTaskV12Meta(
+                dayTimeOverrides = t.dayTimeOverrides,
+                alertMinutesBefore = t.alertMinutesBefore,
+                voiceReadoutEnabled = t.voiceReadoutEnabled
+            )
+        }
         persistAndPublish(
             cur.persisted.copy(
                 syncBackendMode = SyncBackendMode.LOCAL_DEMO,
                 selectedChildFilterId = null,
-                localDemoSnapshot = freshDemo
+                localDemoSnapshot = freshDemo,
+                localTaskV12Meta = freshMeta
             ),
-            status = "已重置本地体验示例数据"
+            status = "已重置本地示例日程数据"
         )
+    }
+
+    // ---- 跨设备文件下载导出 / 分享 / 上传导入同步（v1.3.0） ----
+
+    fun exportSyncBundleJson(
+        exportedAtLabel: String,
+        exportedAtIso: String = OffsetDateTime.now().toString(),
+        timestampSlug: String = DateTimeFormatter.ofPattern("yyyyMMdd_HHmm").format(LocalDateTime.now())
+    ): Pair<String, String>? {
+        val cur = _uiState.value
+        if (!cur.permissions.canEditSchedule) {
+            postError("当前为儿童只读模式，仅家长可导出同步文件")
+            return null
+        }
+        val exportedSnapshot = cur.activeSnapshot.copy(
+            lastSyncedLabel = "已导出 $exportedAtLabel"
+        )
+        persistAndPublish(
+            cur.persisted.copy(
+                syncBackendMode = SyncBackendMode.LOCAL_DEMO,
+                localDemoSnapshot = exportedSnapshot
+            ),
+            status = "已生成同步文件（$exportedAtLabel）"
+        )
+        val safeFamilySlug = sanitizeFileName(exportedSnapshot.family.name)
+        val suggestedFileName = "家庭时间表_${safeFamilySlug}_${timestampSlug}.json"
+        val jsonContent = JsonCodec.encodeSyncBundle(
+            snapshot = exportedSnapshot,
+            exportedAtIso = exportedAtIso,
+            exportedAtLabel = exportedAtLabel
+        )
+        return suggestedFileName to jsonContent
+    }
+
+    fun parseSyncBundleForPreview(rawJson: String): Result<ParsedSyncBundle> =
+        JsonCodec.decodeSyncBundle(rawJson)
+
+    fun applyImportedSyncBundle(
+        bundle: ParsedSyncBundle,
+        mergeMode: Boolean,
+        importedAtLabel: String
+    ): String? {
+        val cur = _uiState.value
+        if (!cur.permissions.canEditSchedule) {
+            return "当前为儿童只读模式，仅家长可导入同步文件"
+        }
+
+        if (!mergeMode) {
+            // 覆盖同步（推荐，与发送方完全一致），保留本机独立的家长 PIN 与提醒/时间格式偏好
+            val nextSnap = bundle.snapshot.copy(
+                lastSyncedLabel = "已从文件同步 $importedAtLabel"
+            )
+            val rebuiltMeta = nextSnap.tasks.associate { t ->
+                t.id to LocalTaskV12Meta(
+                    dayTimeOverrides = t.dayTimeOverrides,
+                    alertMinutesBefore = t.alertMinutesBefore,
+                    voiceReadoutEnabled = t.voiceReadoutEnabled
+                )
+            }
+            val validChildFilter = cur.persisted.selectedChildFilterId
+                ?.takeIf { id -> nextSnap.children.any { it.id == id } }
+            val validLockedChild = cur.persisted.lockedChildIdOnParentDevice
+                ?.takeIf { id -> nextSnap.children.any { it.id == id } }
+
+            persistAndPublish(
+                cur.persisted.copy(
+                    syncBackendMode = SyncBackendMode.LOCAL_DEMO,
+                    selectedChildFilterId = validChildFilter,
+                    lockedChildIdOnParentDevice = validLockedChild,
+                    localDemoSnapshot = nextSnap,
+                    localTaskV12Meta = rebuiltMeta
+                ),
+                status = "覆盖同步成功：已更新「${nextSnap.family.name}」（${nextSnap.children.size} 位孩子 · ${nextSnap.tasks.size} 项日程），本机提醒已刷新"
+            )
+            return null
+        }
+
+        // 合并日程：保留本机已有孩子与独有日程，按 ID 优先、昵称次之匹配孩子并自动重映射任务与单次调课
+        val local = cur.activeSnapshot
+        val targetFamilyId = local.family.id
+        val mergedChildren = local.children.toMutableList()
+        val childIdRemap = mutableMapOf<String, String>()
+
+        for (impChild in bundle.snapshot.children) {
+            val byIdIndex = mergedChildren.indexOfFirst { it.id == impChild.id }
+            if (byIdIndex >= 0) {
+                childIdRemap[impChild.id] = impChild.id
+                mergedChildren[byIdIndex] = mergedChildren[byIdIndex].copy(
+                    nickname = impChild.nickname,
+                    colorHex = impChild.colorHex
+                )
+            } else {
+                val byNicknameIndex = mergedChildren.indexOfFirst {
+                    it.nickname.trim() == impChild.nickname.trim()
+                }
+                if (byNicknameIndex >= 0) {
+                    val matched = mergedChildren[byNicknameIndex]
+                    childIdRemap[impChild.id] = matched.id
+                } else {
+                    val appended = impChild.copy(
+                        familyId = targetFamilyId,
+                        sortOrder = mergedChildren.size
+                    )
+                    mergedChildren.add(appended)
+                    childIdRemap[impChild.id] = appended.id
+                }
+            }
+        }
+
+        val validChildIdSet = mergedChildren.map { it.id }.toSet()
+        val mergedTasks = local.tasks.toMutableList()
+        val taskIdRemap = mutableMapOf<String, String>()
+
+        for (impTask in bundle.snapshot.tasks) {
+            val remappedChildIds = impTask.childIds
+                .mapNotNull { cid -> childIdRemap[cid] ?: cid.takeIf { it in validChildIdSet } }
+                .distinct()
+            if (remappedChildIds.isEmpty()) continue
+
+            val normalizedImp = impTask.copy(
+                familyId = targetFamilyId,
+                childIds = remappedChildIds
+            )
+            val byIdIndex = mergedTasks.indexOfFirst { it.id == normalizedImp.id }
+            if (byIdIndex >= 0) {
+                mergedTasks[byIdIndex] = normalizedImp
+                taskIdRemap[impTask.id] = normalizedImp.id
+            } else {
+                val bySignatureIndex = mergedTasks.indexOfFirst { existing ->
+                    existing.title.trim() == normalizedImp.title.trim() &&
+                        existing.startTime == normalizedImp.startTime &&
+                        existing.endTime == normalizedImp.endTime &&
+                        existing.scheduleType == normalizedImp.scheduleType &&
+                        existing.daysOfWeek == normalizedImp.daysOfWeek &&
+                        existing.singleDate == normalizedImp.singleDate &&
+                        existing.childIds.toSet() == remappedChildIds.toSet()
+                }
+                if (bySignatureIndex >= 0) {
+                    val existingId = mergedTasks[bySignatureIndex].id
+                    mergedTasks[bySignatureIndex] = normalizedImp.copy(id = existingId)
+                    taskIdRemap[impTask.id] = existingId
+                } else {
+                    mergedTasks.add(normalizedImp)
+                    taskIdRemap[impTask.id] = normalizedImp.id
+                }
+            }
+        }
+
+        val mergedTaskMap = mergedTasks.associateBy { it.id }
+        val exceptionMap = LinkedHashMap<Triple<String, String, String>, TaskException>()
+        for (localEx in local.exceptions) {
+            val t = mergedTaskMap[localEx.taskId] ?: continue
+            if (localEx.childId in t.childIds) {
+                exceptionMap[Triple(localEx.taskId, localEx.childId, localEx.exceptionDate)] = localEx
+            }
+        }
+        for (impEx in bundle.snapshot.exceptions) {
+            val mappedTaskId = taskIdRemap[impEx.taskId] ?: impEx.taskId
+            val mappedChildId = childIdRemap[impEx.childId] ?: impEx.childId
+            val targetTask = mergedTaskMap[mappedTaskId] ?: continue
+            if (mappedChildId !in targetTask.childIds) continue
+            val key = Triple(mappedTaskId, mappedChildId, impEx.exceptionDate)
+            val keepId = exceptionMap[key]?.id ?: impEx.id
+            exceptionMap[key] = impEx.copy(
+                id = keepId,
+                familyId = targetFamilyId,
+                taskId = mappedTaskId,
+                childId = mappedChildId
+            )
+        }
+
+        val mergedMeta = cur.persisted.localTaskV12Meta + mergedTasks.associate { t ->
+            t.id to LocalTaskV12Meta(
+                dayTimeOverrides = t.dayTimeOverrides,
+                alertMinutesBefore = t.alertMinutesBefore,
+                voiceReadoutEnabled = t.voiceReadoutEnabled
+            )
+        }
+        val mergedSnap = local.copy(
+            children = mergedChildren,
+            tasks = mergedTasks,
+            exceptions = exceptionMap.values.toList(),
+            lastSyncedLabel = "已合并同步文件 $importedAtLabel"
+        )
+        persistAndPublish(
+            cur.persisted.copy(
+                syncBackendMode = SyncBackendMode.LOCAL_DEMO,
+                localDemoSnapshot = mergedSnap,
+                localTaskV12Meta = mergedMeta
+            ),
+            status = "合并同步成功：当前共 ${mergedChildren.size} 位孩子 · ${mergedTasks.size} 项日程，本机提醒已刷新"
+        )
+        return null
+    }
+
+    private fun sanitizeFileName(raw: String): String {
+        val cleaned = raw.trim()
+            .replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_")
+            .trim('_')
+        return cleaned.ifBlank { "我的家庭" }
     }
 
     // ---- Supabase 云端配置、注册登录、邀请码绑定与实时同步 ----

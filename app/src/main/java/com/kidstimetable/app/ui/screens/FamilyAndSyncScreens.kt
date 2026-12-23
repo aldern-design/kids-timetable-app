@@ -1,5 +1,9 @@
 package com.kidstimetable.app.ui.screens
 
+import android.content.ClipData
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +31,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -39,13 +44,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import com.kidstimetable.app.data.ParsedSyncBundle
 import com.kidstimetable.app.data.TimetableUiState
 import com.kidstimetable.app.model.ChildProfile
 import com.kidstimetable.app.model.PresetPalette
@@ -53,6 +59,12 @@ import com.kidstimetable.app.model.SyncBackendMode
 import com.kidstimetable.app.ui.components.CollapsibleCardSection
 import com.kidstimetable.app.ui.components.SelectorBoxField
 import com.kidstimetable.app.ui.theme.parseHexColor
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+
+private const val MAX_SYNC_FILE_BYTES = 5 * 1024 * 1024
 
 // ============================================================================
 // 1. 家庭管理页（极简列表 + 下拉菜单 + 折叠卡片）
@@ -67,7 +79,6 @@ fun FamilyManagementScreen(
     onConfigurePin: (currentPin: String?, newPin: String) -> String?,
     onResetDemoData: () -> Unit
 ) {
-    val clipboard = LocalClipboardManager.current
     val family = state.activeSnapshot.family
     val children = state.activeSnapshot.children
     val isPinSet = state.persisted.pinGuard.isPinSet
@@ -79,7 +90,6 @@ fun FamilyManagementScreen(
     var oldPinInput by remember { mutableStateOf("") }
     var newPinInput by remember { mutableStateOf("") }
     var pinFeedback by remember { mutableStateOf<String?>(null) }
-    var copyFeedback by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
         modifier = Modifier
@@ -88,30 +98,6 @@ fun FamilyManagementScreen(
         contentPadding = PaddingValues(vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (copyFeedback != null) {
-            item {
-                Surface(color = Color(0xFFDCFCE7), shape = RoundedCornerShape(8.dp)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = copyFeedback.orEmpty(),
-                            color = Color(0xFF166534),
-                            fontSize = 13.sp,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TextButton(onClick = { copyFeedback = null }) {
-                            Text("关闭", fontSize = 12.sp)
-                        }
-                    }
-                }
-            }
-        }
-
         // 核心常驻卡片：孩子列表 + 右侧 ⋮ 菜单
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -140,10 +126,6 @@ fun FamilyManagementScreen(
                         ChildProfileCompactRow(
                             child = child,
                             canRemove = children.size > 1,
-                            onCopyInvite = {
-                                clipboard.setText(AnnotatedString(child.childInviteCode))
-                                copyFeedback = "已复制「${child.nickname}」儿童邀请码：${child.childInviteCode}"
-                            },
                             onEdit = { editingChild = child },
                             onRemove = { onDeleteChild(child.id) }
                         )
@@ -152,10 +134,10 @@ fun FamilyManagementScreen(
             }
         }
 
-        // 折叠项 1：家庭名称与家长邀请码
+        // 折叠项 1：家庭名称
         item {
             CollapsibleCardSection(
-                title = "家庭名称与家长邀请码",
+                title = "家庭名称",
                 summary = family.name,
                 initiallyExpanded = false
             ) {
@@ -173,35 +155,6 @@ fun FamilyManagementScreen(
                     )
                     Button(onClick = { onUpdateFamilyName(familyNameDraft) }) {
                         Text("保存")
-                    }
-                }
-
-                if (family.parentInviteCode.isNotBlank()) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "家长邀请码：${family.parentInviteCode}",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            TextButton(
-                                onClick = {
-                                    clipboard.setText(AnnotatedString(family.parentInviteCode))
-                                    copyFeedback = "已复制家长邀请码：${family.parentInviteCode}"
-                                }
-                            ) {
-                                Text("复制")
-                            }
-                        }
                     }
                 }
             }
@@ -255,12 +208,12 @@ fun FamilyManagementScreen(
             }
         }
 
-        // 折叠项 3：本地体验数据重置
+        // 折叠项 3：本地示例数据重置
         if (state.persisted.syncBackendMode == SyncBackendMode.LOCAL_DEMO) {
             item {
                 CollapsibleCardSection(
                     title = "本地示例数据",
-                    summary = "体验模式",
+                    summary = "恢复初始模板",
                     initiallyExpanded = false
                 ) {
                     Row(
@@ -269,7 +222,7 @@ fun FamilyManagementScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "恢复初始示例日程",
+                            text = "恢复初始双孩示例日程",
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -300,7 +253,6 @@ fun FamilyManagementScreen(
 private fun ChildProfileCompactRow(
     child: ChildProfile,
     canRemove: Boolean,
-    onCopyInvite: () -> Unit,
     onEdit: () -> Unit,
     onRemove: () -> Unit
 ) {
@@ -350,13 +302,6 @@ private fun ChildProfileCompactRow(
                     expanded = menuOpen,
                     onDismissRequest = { menuOpen = false }
                 ) {
-                    DropdownMenuItem(
-                        text = { Text("复制儿童邀请码（${child.childInviteCode}）") },
-                        onClick = {
-                            menuOpen = false
-                            onCopyInvite()
-                        }
-                    )
                     DropdownMenuItem(
                         text = { Text("编辑") },
                         onClick = {
@@ -466,40 +411,93 @@ private fun ChildProfileEditorDialog(
 }
 
 // ============================================================================
-// 2. 云同步页（紧凑状态栏 + 分步折叠手风琴 + 绑定方式下拉框）
+// 2. 跨设备文件下载 / 分享 / 上传导入同步页（v1.3.0）
 // ============================================================================
 
-private enum class FamilyBindMode(val label: String) {
-    JOIN_BY_CODE("输入邀请码加入"),
-    CREATE_NEW("创建新家庭")
-}
-
 @Composable
-fun CloudSyncScreen(
+fun FileSyncScreen(
     state: TimetableUiState,
-    onSaveEndpoint: (url: String, anonKey: String) -> String?,
-    onAuthenticate: (email: String, password: String, isSignUp: Boolean) -> Unit,
-    onCreateCloudFamily: (familyName: String, displayName: String) -> Unit,
-    onJoinCloudFamily: (inviteCode: String, displayName: String) -> Unit,
-    onRefreshNow: () -> Unit,
-    onSwitchToLocalDemo: () -> Unit,
-    onSignOut: () -> Unit
+    onExportSyncBundle: (exportedAtLabel: String) -> Pair<String, String>?,
+    onParseSyncBundle: (rawJson: String) -> Result<ParsedSyncBundle>,
+    onApplyImportedBundle: (bundle: ParsedSyncBundle, mergeMode: Boolean, importedAtLabel: String) -> String?,
+    onPostStatus: (String) -> Unit,
+    onPostError: (String) -> Unit
 ) {
+    val context = LocalContext.current
     val perms = state.permissions
-    val session = state.persisted.cloudSession
-    val isCloud = state.persisted.syncBackendMode == SyncBackendMode.SUPABASE_CLOUD
-    val hasEndpoint = session.supabaseUrl.isNotBlank() && session.supabaseAnonKey.isNotBlank()
+    val activeSnapshot = state.activeSnapshot
+    val family = activeSnapshot.family
+    val children = activeSnapshot.children
+    val tasks = activeSnapshot.tasks
 
-    var urlDraft by remember(session.supabaseUrl) { mutableStateOf(session.supabaseUrl) }
-    var anonKeyDraft by remember(session.supabaseAnonKey) { mutableStateOf(session.supabaseAnonKey) }
-    var emailDraft by remember(session.userEmail) { mutableStateOf(session.userEmail) }
-    var passwordDraft by remember { mutableStateOf("") }
-    var familyNameDraft by remember { mutableStateOf("阳光幸福家") }
-    var displayNameDraft by remember { mutableStateOf("妈妈") }
-    var inviteCodeDraft by remember { mutableStateOf("") }
-    var bindMode by remember { mutableStateOf(FamilyBindMode.JOIN_BY_CODE) }
-    var bindModeMenuOpen by remember { mutableStateOf(false) }
-    var localError by remember { mutableStateOf<String?>(null) }
+    var pendingDownloadJson by remember { mutableStateOf<String?>(null) }
+    var pendingImportBundle by remember { mutableStateOf<ParsedSyncBundle?>(null) }
+    var selectedMergeMode by remember { mutableStateOf(false) }
+
+    val saveDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val contentToWrite = pendingDownloadJson
+        pendingDownloadJson = null
+        if (uri == null || contentToWrite == null) return@rememberLauncherForActivityResult
+
+        runCatching {
+            val out = context.contentResolver.openOutputStream(uri, "wt")
+                ?: context.contentResolver.openOutputStream(uri)
+                ?: throw IllegalStateException("无法打开所选保存位置")
+            out.use { stream ->
+                stream.write(contentToWrite.toByteArray(Charsets.UTF_8))
+                stream.flush()
+            }
+        }.onSuccess {
+            onPostStatus("同步文件已保存，可发送给其他设备导入")
+        }.onFailure { err ->
+            onPostError("保存同步文件失败：${err.message ?: "存储写入异常"}")
+        }
+    }
+
+    val openDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+
+        val readResult = runCatching {
+            val input = context.contentResolver.openInputStream(uri)
+                ?: throw IllegalArgumentException("无法读取所选文件")
+            input.use { stream ->
+                val buffer = ByteArrayOutputStream()
+                val chunk = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val read = stream.read(chunk)
+                    if (read < 0) break
+                    total += read
+                    if (total > MAX_SYNC_FILE_BYTES) {
+                        throw IllegalArgumentException("所选文件超过 5 MB 限制，请选择有效的时间表 .json 同步文件")
+                    }
+                    buffer.write(chunk, 0, read)
+                }
+                buffer.toByteArray().toString(Charsets.UTF_8)
+            }
+        }
+
+        readResult.fold(
+            onSuccess = { rawText ->
+                onParseSyncBundle(rawText).fold(
+                    onSuccess = { parsed ->
+                        selectedMergeMode = false
+                        pendingImportBundle = parsed
+                    },
+                    onFailure = { parseErr ->
+                        onPostError(parseErr.message ?: "所选文件不是有效的家庭儿童时间表同步文件")
+                    }
+                )
+            },
+            onFailure = { ioErr ->
+                onPostError(ioErr.message ?: "读取同步文件失败")
+            }
+        )
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -508,70 +506,54 @@ fun CloudSyncScreen(
         contentPadding = PaddingValues(vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 顶部精简状态栏
+        // 顶部摘要卡片
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 14.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(
-                            text = state.persisted.syncBackendMode.label,
+                            text = "家庭：${family.name}",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )
-                        val syncDetail = if (isCloud) {
-                            val rt = if (state.realtimeConnected) "实时已连接" else "离线缓存"
-                            "$rt · ${state.activeSnapshot.lastSyncedLabel}"
-                        } else {
-                            state.activeSnapshot.lastSyncedLabel
-                        }
-                        Text(
-                            text = syncDetail,
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    if (isCloud && session.hasJoinedFamily) {
-                        OutlinedButton(onClick = onRefreshNow, enabled = !state.isSyncing) {
-                            Text("刷新")
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = state.persisted.syncBackendMode.label,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
                         }
                     }
+                    Text(
+                        text = "${children.size} 位孩子 · ${tasks.size} 项日程",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = activeSnapshot.lastSyncedLabel,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }
 
-        // 儿童独立只读账号：极简只读面板
-        if (perms.isChildIndependentAccount) {
-            item {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text("儿童只读账号：${session.userEmail}", fontWeight = FontWeight.SemiBold)
-                        Text(
-                            text = "所属家庭：${state.activeSnapshot.family.name}",
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        OutlinedButton(onClick = onSignOut) {
-                            Text("退出账号")
-                        }
-                    }
-                }
-            }
-            return@LazyColumn
-        }
-
-        // 同机儿童模式：锁定配置修改
-        if (perms.isParentDeviceKidsMode) {
+        // 儿童只读模式保护提示
+        if (perms.isReadOnly) {
             item {
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                     Column(
@@ -580,11 +562,11 @@ fun CloudSyncScreen(
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text("当前为儿童只读视图", fontWeight = FontWeight.SemiBold)
                         Text(
-                            text = "请点击右上角「解锁」返回家长模式后再调整云同步。",
+                            text = "当前为儿童只读视图 — 请点击右上角「解锁」输入家长密码后再导出或导入同步文件",
                             fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                     }
                 }
@@ -592,207 +574,273 @@ fun CloudSyncScreen(
             return@LazyColumn
         }
 
-        if (localError != null) {
-            item {
-                Surface(color = Color(0xFFFEE2E2), shape = RoundedCornerShape(8.dp)) {
+        // 卡片 1：导出时间表文件（下载保存 + 一键分享）
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Text(
-                        text = localError.orEmpty(),
-                        color = Color(0xFFB91C1C),
-                        modifier = Modifier.padding(12.dp),
-                        fontSize = 13.sp
+                        text = "1. 导出时间表文件（发送给其他设备）",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
                     )
-                }
-            }
-        }
+                    Text(
+                        text = "将当前家庭档案、全部日程与提醒配置打包为 .json 同步文件。",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
 
-        // 步骤 1：服务器连接
-        item {
-            CollapsibleCardSection(
-                title = "1. 服务器连接",
-                summary = if (hasEndpoint) "已配置" else "未配置",
-                initiallyExpanded = !hasEndpoint
-            ) {
-                OutlinedTextField(
-                    value = urlDraft,
-                    onValueChange = { urlDraft = it; localError = null },
-                    label = { Text("Supabase URL") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = anonKeyDraft,
-                    onValueChange = { anonKeyDraft = it; localError = null },
-                    label = { Text("Anon Key") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { localError = onSaveEndpoint(urlDraft, anonKeyDraft) }) {
-                        Text("保存连接")
-                    }
-                    if (isCloud) {
-                        OutlinedButton(onClick = onSwitchToLocalDemo) {
-                            Text("切回本地体验")
-                        }
-                    }
-                }
-            }
-        }
-
-        // 步骤 2：账号登录
-        item {
-            CollapsibleCardSection(
-                title = "2. 账号登录",
-                summary = if (session.isAuthenticated) session.userEmail else "未登录",
-                initiallyExpanded = hasEndpoint && !session.isAuthenticated
-            ) {
-                if (session.isAuthenticated) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(session.userEmail, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                            Text(
-                                text = if (session.hasJoinedFamily) session.accountRole.label else "未绑定家庭",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        OutlinedButton(onClick = onSignOut) {
-                            Text("退出账号")
-                        }
-                    }
-                } else {
-                    OutlinedTextField(
-                        value = emailDraft,
-                        onValueChange = { emailDraft = it },
-                        label = { Text("邮箱") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = passwordDraft,
-                        onValueChange = { passwordDraft = it },
-                        label = { Text("密码（至少6位）") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = { onAuthenticate(emailDraft, passwordDraft, false) },
-                            enabled = !state.isSyncing
+                            onClick = {
+                                val nowLabel = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+                                    .format(LocalDateTime.now())
+                                val exported = onExportSyncBundle(nowLabel) ?: return@Button
+                                pendingDownloadJson = exported.second
+                                runCatching {
+                                    saveDocumentLauncher.launch(exported.first)
+                                }.onFailure { err ->
+                                    pendingDownloadJson = null
+                                    onPostError("无法打开系统文件保存器：${err.message ?: "请尝试右侧分享按钮"}")
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Text("登录")
+                            Text("⬇ 下载保存到本机")
                         }
+
                         OutlinedButton(
-                            onClick = { onAuthenticate(emailDraft, passwordDraft, true) },
-                            enabled = !state.isSyncing
+                            onClick = {
+                                val nowLabel = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+                                    .format(LocalDateTime.now())
+                                val exported = onExportSyncBundle(nowLabel) ?: return@OutlinedButton
+                                runCatching {
+                                    val exportDir = File(context.cacheDir, "sync_exports").apply { mkdirs() }
+                                    exportDir.listFiles()?.forEach { old ->
+                                        runCatching { old.delete() }
+                                    }
+                                    val shareFile = File(exportDir, exported.first)
+                                    shareFile.writeText(exported.second, Charsets.UTF_8)
+                                    val contentUri = FileProvider.getUriForFile(
+                                        context,
+                                        "${context.packageName}.fileprovider",
+                                        shareFile
+                                    )
+                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "application/json"
+                                        putExtra(Intent.EXTRA_STREAM, contentUri)
+                                        putExtra(Intent.EXTRA_SUBJECT, "家庭儿童时间表同步文件 - ${family.name}")
+                                        clipData = ClipData.newRawUri("家庭时间表同步文件", contentUri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(
+                                        Intent.createChooser(sendIntent, "分享时间表同步文件")
+                                    )
+                                }.onFailure { err ->
+                                    onPostError("无法调起系统分享面板：${err.message ?: "请使用左侧下载保存到本机"}")
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Text("注册")
+                            Text("📤 分享给家人（微信/邮件等）")
                         }
                     }
                 }
             }
         }
 
-        // 步骤 3：绑定家庭（通过下拉框切换「输入邀请码加入」与「创建新家庭」）
-        if (session.isAuthenticated) {
-            item {
-                CollapsibleCardSection(
-                    title = "3. 绑定家庭",
-                    summary = if (session.hasJoinedFamily) state.activeSnapshot.family.name else "未绑定",
-                    initiallyExpanded = !session.hasJoinedFamily
+        // 卡片 2：上传导入时间表文件
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Box {
-                        SelectorBoxField(
-                            label = "绑定方式",
-                            value = bindMode.label,
-                            onClick = { bindModeMenuOpen = true },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        DropdownMenu(
-                            expanded = bindModeMenuOpen,
-                            onDismissRequest = { bindModeMenuOpen = false }
-                        ) {
-                            FamilyBindMode.entries.forEach { mode ->
-                                val active = bindMode == mode
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = if (active) "✓ ${mode.label}" else mode.label,
-                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
-                                        )
-                                    },
-                                    onClick = {
-                                        bindMode = mode
-                                        bindModeMenuOpen = false
-                                    }
-                                )
-                            }
-                        }
-                    }
-
-                    OutlinedTextField(
-                        value = displayNameDraft,
-                        onValueChange = { displayNameDraft = it },
-                        label = { Text("您的称呼") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                    Text(
+                        text = "2. 上传导入时间表文件（同步到本机）",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "选择另一台手机或平板发来的 .json 同步文件，更新本机日程并自动刷新到点提醒。",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
-                    when (bindMode) {
-                        FamilyBindMode.JOIN_BY_CODE -> {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                OutlinedTextField(
-                                    value = inviteCodeDraft,
-                                    onValueChange = { inviteCodeDraft = it.uppercase() },
-                                    label = { Text("邀请码（PR-... 或 KD-...）") },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
+                    Button(
+                        onClick = {
+                            runCatching {
+                                openDocumentLauncher.launch(
+                                    arrayOf(
+                                        "application/json",
+                                        "text/*",
+                                        "application/octet-stream",
+                                        "*/*"
+                                    )
                                 )
-                                Button(
-                                    onClick = { onJoinCloudFamily(inviteCodeDraft, displayNameDraft) },
-                                    enabled = !state.isSyncing
-                                ) {
-                                    Text("加入")
-                                }
+                            }.onFailure { err ->
+                                onPostError("无法打开系统文件选择器：${err.message ?: "系统组件不可用"}")
                             }
-                        }
-
-                        FamilyBindMode.CREATE_NEW -> {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                OutlinedTextField(
-                                    value = familyNameDraft,
-                                    onValueChange = { familyNameDraft = it },
-                                    label = { Text("新家庭名称") },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Button(
-                                    onClick = { onCreateCloudFamily(familyNameDraft, displayNameDraft) },
-                                    enabled = !state.isSyncing
-                                ) {
-                                    Text("创建")
-                                }
-                            }
-                        }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("⬆ 选择同步文件导入")
                     }
                 }
+            }
+        }
+
+        // 折叠说明卡片：跨设备同步说明
+        item {
+            CollapsibleCardSection(
+                title = "跨设备同步说明",
+                summary = "3 步完成多手机/平板同步",
+                initiallyExpanded = false
+            ) {
+                Text(
+                    text = "1. 导出或分享：一位家长排好日程后，点击上方「下载保存到本机」或「分享给家人」。",
+                    fontSize = 13.sp
+                )
+                Text(
+                    text = "2. 发送文件：通过微信、邮件、网盘或蓝牙，把生成的 .json 文件发到另一位家长手机或孩子的平板。",
+                    fontSize = 13.sp
+                )
+                Text(
+                    text = "3. 导入同步：另一台设备打开底部「同步」页，点击「选择同步文件导入」即可更新日程并自动刷新语音提醒；若为孩子的平板，导入后点击顶部「儿童模式」输入家长密码即可锁定只读视图。",
+                    fontSize = 13.sp
+                )
+            }
+        }
+    }
+
+    val bundlePreview = pendingImportBundle
+    if (bundlePreview != null) {
+        SyncImportConfirmDialog(
+            bundle = bundlePreview,
+            mergeMode = selectedMergeMode,
+            onSelectMergeMode = { selectedMergeMode = it },
+            onConfirm = {
+                val nowLabel = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+                    .format(LocalDateTime.now())
+                val err = onApplyImportedBundle(bundlePreview, selectedMergeMode, nowLabel)
+                pendingImportBundle = null
+                if (err != null) {
+                    onPostError(err)
+                }
+            },
+            onDismiss = { pendingImportBundle = null }
+        )
+    }
+}
+
+@Composable
+private fun SyncImportConfirmDialog(
+    bundle: ParsedSyncBundle,
+    mergeMode: Boolean,
+    onSelectMergeMode: (Boolean) -> Unit,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val snap = bundle.snapshot
+    val childNames = snap.children.joinToString("、") { it.nickname }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("确认导入时间表同步文件", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text("家庭名称：${snap.family.name}", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text("文件时间：${bundle.exportedAtLabel}", fontSize = 12.sp)
+                        Text("孩子档案：$childNames（共 ${snap.children.size} 人）", fontSize = 12.sp)
+                        Text(
+                            text = "日程数量：${snap.tasks.size} 项日程 · ${snap.exceptions.size} 条单日调课/请假",
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                ImportModeOptionCard(
+                    selected = !mergeMode,
+                    title = "覆盖同步（推荐，与对方完全一致）",
+                    subtitle = "用文件中的家庭与全部日程替换本机日程，保留本机家长密码与提醒开关。",
+                    onClick = { onSelectMergeMode(false) }
+                )
+
+                ImportModeOptionCard(
+                    selected = mergeMode,
+                    title = "合并日程（保留本机独有日程）",
+                    subtitle = "保留本机已有日程，按孩子昵称自动匹配并合并文件中的新增或修改项。",
+                    onClick = { onSelectMergeMode(true) }
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = onConfirm) {
+                Text("确认导入")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        }
+    )
+}
+
+@Composable
+private fun ImportModeOptionCard(
+    selected: Boolean,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        color = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
+        },
+        shape = RoundedCornerShape(10.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RadioButton(selected = selected, onClick = onClick)
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Text(
+                    text = subtitle,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
 }
+
 

@@ -303,37 +303,37 @@ class KidsTimetableTest {
             controller.close()
         }
 
-        // 3) 儿童独立账号 (AccountRole.CHILD)：永久只读，绝不允许通过 PIN 解锁为家长模式
+        // 3) 儿童独立账号 (AccountRole.CHILD) 权限矩阵 + 旧版云状态升级自动归并至本机文件同步模式
         val demoSnap = LocalDemoSeed.createSampleSnapshot(LocalDate.of(2026, 12, 21))
-        val childAccountFile = File(tempFolder.newFolder(), "child_account.json")
-        val childAccountStore = JsonStateStore(childAccountFile)
-        childAccountStore.save(
-            PersistedAppState(
-                syncBackendMode = SyncBackendMode.SUPABASE_CLOUD,
-                pinGuard = PinAndPermissionManager.createPinGuard("1357"),
-                cloudSession = CloudSession(
-                    supabaseUrl = "https://example.supabase.co",
-                    supabaseAnonKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.example_anon_key",
-                    accessToken = "", // 离线缓存态，避免单测发起真实网络请求
-                    userId = "child-user-99",
-                    userEmail = "duoduo@example.com",
-                    familyId = demoSnap.family.id,
-                    accountRole = AccountRole.CHILD,
-                    boundChildId = LocalDemoSeed.CHILD_DUODUO_ID
-                ).copy(accessToken = "offline-jwt-token"),
-                localDemoSnapshot = demoSnap,
-                cloudCachedSnapshot = demoSnap
-            )
+        val legacyChildAccountState = PersistedAppState(
+            syncBackendMode = SyncBackendMode.SUPABASE_CLOUD,
+            pinGuard = PinAndPermissionManager.createPinGuard("1357"),
+            cloudSession = CloudSession(
+                supabaseUrl = "https://example.supabase.co",
+                supabaseAnonKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.example_anon_key",
+                accessToken = "offline-jwt-token",
+                userId = "child-user-99",
+                userEmail = "duoduo@example.com",
+                familyId = demoSnap.family.id,
+                accountRole = AccountRole.CHILD,
+                boundChildId = LocalDemoSeed.CHILD_DUODUO_ID
+            ),
+            localDemoSnapshot = demoSnap,
+            cloudCachedSnapshot = demoSnap
         )
-
-        val loadedChildState = childAccountStore.loadOrDefault()
-        val childPerms = PinAndPermissionManager.resolvePermissions(loadedChildState)
+        val childPerms = PinAndPermissionManager.resolvePermissions(legacyChildAccountState)
         assertTrue(childPerms.isChildIndependentAccount)
         assertTrue(childPerms.isReadOnly)
         assertFalse(childPerms.canEditSchedule)
         assertFalse(childPerms.canManageFamilyAndPin)
         assertFalse(childPerms.canUnlockParentModeWithPin)
         assertEquals(LocalDemoSeed.CHILD_DUODUO_ID, childPerms.effectiveChildFilterId)
+
+        val childAccountFile = File(tempFolder.newFolder(), "child_account.json")
+        val childAccountStore = JsonStateStore(childAccountFile)
+        childAccountStore.save(legacyChildAccountState)
+        val loadedChildState = childAccountStore.loadOrDefault()
+        assertEquals(SyncBackendMode.LOCAL_DEMO, loadedChildState.syncBackendMode)
     }
 
     @Test
@@ -351,7 +351,7 @@ class KidsTimetableTest {
         assertEquals("OVERRIDE", encodedEx.getString("exception_type"))
         assertEquals(sample.exceptions.first(), JsonCodec.decodeExceptionRow(encodedEx))
 
-        // 验证完整本地离线缓存写入磁盘并重新读取一致
+        // 验证旧版 SUPABASE_CLOUD 缓存写入磁盘后重新读取时无损迁移至 LOCAL_DEMO 并将 cloudCachedSnapshot 提升为主快照
         val cacheFile = File(tempFolder.newFolder(), "offline_cache.json")
         val store = JsonStateStore(cacheFile)
         val stateToSave = PersistedAppState(
@@ -368,19 +368,22 @@ class KidsTimetableTest {
                 familyId = sample.family.id,
                 accountRole = AccountRole.PARENT
             ),
-            localDemoSnapshot = sample,
+            localDemoSnapshot = LocalDemoSeed.createSampleSnapshot(refDate).copy(
+                family = Family("old-demo", "初始未改模板", "PR-OLD")
+            ),
             cloudCachedSnapshot = sample.copy(lastSyncedLabel = "云端已同步 12:00:00")
         )
         store.save(stateToSave)
 
         val reloaded = store.loadOrDefault(refDate)
-        assertEquals(SyncBackendMode.SUPABASE_CLOUD, reloaded.syncBackendMode)
+        assertEquals(SyncBackendMode.LOCAL_DEMO, reloaded.syncBackendMode)
         assertEquals(TimeDisplayFormat.HOUR_12, reloaded.timeDisplayFormat)
         assertEquals("mama@example.com", reloaded.cloudSession.userEmail)
-        assertEquals(sample.children, reloaded.cloudCachedSnapshot?.children)
-        assertEquals(sample.tasks, reloaded.cloudCachedSnapshot?.tasks)
-        assertEquals(sample.exceptions, reloaded.cloudCachedSnapshot?.exceptions)
-        assertEquals("云端已同步 12:00:00", reloaded.cloudCachedSnapshot?.lastSyncedLabel)
+        assertEquals(sample.family, reloaded.localDemoSnapshot.family)
+        assertEquals(sample.children, reloaded.localDemoSnapshot.children)
+        assertEquals(sample.tasks, reloaded.localDemoSnapshot.tasks)
+        assertEquals(sample.exceptions, reloaded.localDemoSnapshot.exceptions)
+        assertEquals("云端已同步 12:00:00", reloaded.localDemoSnapshot.lastSyncedLabel)
     }
 
     @Test
@@ -792,4 +795,151 @@ class KidsTimetableTest {
         assertNull(explicitDisabled.alertMinutesBefore)
         assertFalse(explicitDisabled.voiceReadoutEnabled)
     }
+
+    @Test
+    fun fileSyncBundleRoundTrip_replaceAndMergeImport_andKidsModeGuard() {
+        val refDate = LocalDate.of(2026, 12, 21)
+
+        // 1) 验证便携同步包编码/解码往返无损（含 UTF-8 BOM 容错、dayTimeOverrides、alertMinutesBefore、exceptions）与非法文件中文报错
+        val childLeleB = ChildProfile("uuid-b-lele", "fam-b", "乐乐", "#059669", "KD-B1", 0)
+        val childGuoguoB = ChildProfile("uuid-b-guoguo", "fam-b", "果果", "#D97706", "KD-B2", 1)
+        val calligraphyTask = ScheduleTask(
+            id = "task-b-calligraphy",
+            familyId = "fam-b",
+            title = "硬笔书法课",
+            childIds = listOf("uuid-b-lele", "uuid-b-guoguo"),
+            startTime = "18:30",
+            endTime = "19:30",
+            scheduleType = ScheduleType.WEEKLY,
+            daysOfWeek = setOf(2, 5),
+            dayTimeOverrides = mapOf(5 to DayTimeSlot("19:00", "20:00")),
+            responsiblePerson = "妈妈陪练",
+            notes = "带田字格本与钢笔",
+            alertMinutesBefore = 10,
+            voiceReadoutEnabled = true
+        )
+        val calligraphySkipEx = TaskException(
+            id = "ex-b-1",
+            familyId = "fam-b",
+            taskId = "task-b-calligraphy",
+            childId = "uuid-b-lele",
+            exceptionDate = "2026-12-22",
+            type = ExceptionType.OVERRIDE,
+            overrideStartTime = "18:45",
+            overrideEndTime = "19:45",
+            overrideResponsiblePerson = "外婆接送"
+        )
+        val sourceSnapB = FamilySnapshot(
+            family = Family("fam-b", "阳光书香家", "PR-B99"),
+            children = listOf(childLeleB, childGuoguoB),
+            tasks = listOf(calligraphyTask),
+            exceptions = listOf(calligraphySkipEx),
+            lastSyncedLabel = "已导出 2026-12-21 20:00"
+        )
+
+        val encodedBundle = JsonCodec.encodeSyncBundle(
+            snapshot = sourceSnapB,
+            exportedAtIso = "2026-12-21T20:00:00+08:00",
+            exportedAtLabel = "2026-12-21 20:00"
+        )
+        val parsedWithBom = JsonCodec.decodeSyncBundle("\uFEFF  $encodedBundle  ").getOrThrow()
+        assertEquals("2026-12-21 20:00", parsedWithBom.exportedAtLabel)
+        assertEquals(sourceSnapB.family.name, parsedWithBom.snapshot.family.name)
+        assertEquals(sourceSnapB.children, parsedWithBom.snapshot.children)
+        assertEquals(sourceSnapB.tasks, parsedWithBom.snapshot.tasks)
+        assertEquals(sourceSnapB.exceptions, parsedWithBom.snapshot.exceptions)
+
+        assertTrue(JsonCodec.decodeSyncBundle("   ").isFailure)
+        assertTrue(JsonCodec.decodeSyncBundle("{not-json").isFailure)
+        assertTrue(JsonCodec.decodeSyncBundle("""{"app_id":"other.app","snapshot":{}}""").isFailure)
+        val wrongObjErr = JsonCodec.decodeSyncBundle("""{"hello":"world"}""").exceptionOrNull()
+        assertEquals("所选文件不是有效的家庭儿童时间表同步文件", wrongObjErr?.message)
+
+        // 2) 验证覆盖同步（Replace 模式）：完整替换家庭与日程，但保留本机 PIN 锁与设备提醒/时间制偏好，并刷新持久化通知回调
+        var persistedCallbackCount = 0
+        val replaceFile = File(tempFolder.newFolder(), "replace_sync.json")
+        val replaceController = TimetableController(
+            stateStore = JsonStateStore(replaceFile),
+            initialDate = refDate,
+            onStatePersisted = { _, _ -> persistedCallbackCount++ }
+        )
+        try {
+            assertNull(replaceController.configureParentPin(null, "2468"))
+            replaceController.toggleTimeDisplayFormat() // 切为 12 小时制
+            replaceController.toggleDeviceVoiceReadoutEnabled() // 切为 false
+
+            // 进入儿童只读模式时，禁止导出和导入
+            assertNull(replaceController.enterKidsModeOnDevice(LocalDemoSeed.CHILD_LELE_ID))
+            assertNull(replaceController.exportSyncBundleJson("2026-12-21 20:05"))
+            assertNotNull(replaceController.applyImportedSyncBundle(parsedWithBom, mergeMode = false, importedAtLabel = "2026-12-21 20:06"))
+
+            // 输入家长 PIN 解锁后执行导出与覆盖导入
+            assertNull(replaceController.unlockParentModeWithPin("2468"))
+            val exportedPair = replaceController.exportSyncBundleJson("2026-12-21 20:10", timestampSlug = "20261221_2010")
+            assertNotNull(exportedPair)
+            assertTrue(exportedPair!!.first.startsWith("家庭时间表_"))
+            assertTrue(exportedPair.first.endsWith("_20261221_2010.json"))
+
+            val countBeforeImport = persistedCallbackCount
+            assertNull(
+                replaceController.applyImportedSyncBundle(
+                    bundle = parsedWithBom,
+                    mergeMode = false,
+                    importedAtLabel = "2026-12-21 20:15"
+                )
+            )
+            assertTrue(persistedCallbackCount > countBeforeImport)
+
+            val afterReplace = replaceController.uiState.value
+            assertEquals("阳光书香家", afterReplace.activeSnapshot.family.name)
+            assertEquals(listOf("乐乐", "果果"), afterReplace.activeSnapshot.children.map { it.nickname })
+            assertEquals(1, afterReplace.activeSnapshot.tasks.size)
+            assertEquals("硬笔书法课", afterReplace.activeSnapshot.tasks.single().title)
+            assertEquals(10, afterReplace.activeSnapshot.tasks.single().alertMinutesBefore)
+            assertEquals("已从文件同步 2026-12-21 20:15", afterReplace.activeSnapshot.lastSyncedLabel)
+            // 验证本机 PIN 与偏好保留不变
+            assertTrue(afterReplace.persisted.pinGuard.isPinSet)
+            assertEquals(TimeDisplayFormat.HOUR_12, afterReplace.persisted.timeDisplayFormat)
+            assertFalse(afterReplace.persisted.deviceVoiceReadoutEnabled)
+        } finally {
+            replaceController.close()
+        }
+
+        // 3) 验证合并同步（Merge 模式）：两台独立手机各自创建了不同 UUID 的「乐乐」，合并时按昵称自动匹配不重复创建「乐乐」，并重映射任务与单次调课 ID，同时保留本机独有日程
+        val mergeFile = File(tempFolder.newFolder(), "merge_sync.json")
+        val mergeController = TimetableController(JsonStateStore(mergeFile), initialDate = refDate)
+        try {
+            val localLeleId = mergeController.uiState.value.activeSnapshot.children.first { it.nickname == "乐乐" }.id
+            val localTaskCountBefore = mergeController.uiState.value.activeSnapshot.tasks.size
+
+            assertNull(
+                mergeController.applyImportedSyncBundle(
+                    bundle = parsedWithBom,
+                    mergeMode = true,
+                    importedAtLabel = "2026-12-21 20:30"
+                )
+            )
+
+            val mergedSnap = mergeController.uiState.value.activeSnapshot
+            // 原有「乐乐」「朵朵」 + 新增「果果」= 3 位孩子，「乐乐」绝不重复且保留本机 localLeleId
+            assertEquals(listOf("乐乐", "朵朵", "果果"), mergedSnap.children.map { it.nickname })
+            assertEquals(localLeleId, mergedSnap.children.first { it.nickname == "乐乐" }.id)
+
+            // 原有全部日程保留 + 新增「硬笔书法课」
+            assertEquals(localTaskCountBefore + 1, mergedSnap.tasks.size)
+            val mergedCalligraphy = mergedSnap.tasks.first { it.title == "硬笔书法课" }
+            assertTrue(localLeleId in mergedCalligraphy.childIds)
+            assertFalse("uuid-b-lele" in mergedCalligraphy.childIds)
+
+            // 验证「乐乐」在周二 2026-12-22 的单次调课记录也已自动重映射到本机 localLeleId
+            val tueExpanded = ScheduleEngine.expandForDate(mergedSnap, LocalDate.of(2026, 12, 22))
+                .first { it.taskId == mergedCalligraphy.id && it.childId == localLeleId }
+            assertEquals("18:45", tueExpanded.startTime)
+            assertEquals("外婆接送", tueExpanded.responsiblePerson)
+            assertTrue(tueExpanded.isOverridden)
+        } finally {
+            mergeController.close()
+        }
+    }
 }
+
